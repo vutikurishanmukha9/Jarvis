@@ -30,10 +30,7 @@ JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 JobObjectExtendedLimitInformation = 9
 
-_IS_WINDOWS = sys.platform == "win32"
-
-
-if _IS_WINDOWS:
+if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
@@ -93,69 +90,69 @@ class WindowsJobSandbox:
         self.kill_on_close = kill_on_close
         self.job_handle: Optional[int] = None
 
-        if _IS_WINDOWS:
+        if sys.platform == "win32":
             self._init_windows_job()
 
     def _init_windows_job(self) -> None:
         """Initialize Windows kernel Job Object with extended limit info."""
-        try:
-            handle = _kernel32.CreateJobObjectW(None, None)
-            if not handle:
-                logger.warning("Failed to create Windows Job Object handle.")
-                return
+        if sys.platform == "win32":
+            try:
+                handle = _kernel32.CreateJobObjectW(None, None)
+                if not handle:
+                    logger.warning("Failed to create Windows Job Object handle.")
+                    return
 
-            self.job_handle = handle
+                self.job_handle = handle
 
-            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            if self.kill_on_close:
-                flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                if self.kill_on_close:
+                    flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 
-            info.BasicLimitInformation.LimitFlags = flags
-            info.BasicLimitInformation.ActiveProcessLimit = 1
-            info.ProcessMemoryLimit = self.memory_limit_bytes
-            info.JobMemoryLimit = self.memory_limit_bytes
+                info.BasicLimitInformation.LimitFlags = flags
+                info.BasicLimitInformation.ActiveProcessLimit = 1
+                info.ProcessMemoryLimit = self.memory_limit_bytes
+                info.JobMemoryLimit = self.memory_limit_bytes
 
-            success = _kernel32.SetInformationJobObject(
-                self.job_handle,
-                JobObjectExtendedLimitInformation,
-                ctypes.byref(info),
-                ctypes.sizeof(info),
-            )
-            if not success:
-                logger.warning("SetInformationJobObject failed with error code %d", ctypes.get_last_error())
-                self.close()
-            else:
-                logger.debug(
-                    "Windows Job Object configured with %d MB memory limit and KillOnClose=%s.",
-                    self.memory_limit_mb,
-                    self.kill_on_close,
+                success = _kernel32.SetInformationJobObject(
+                    self.job_handle,
+                    JobObjectExtendedLimitInformation,
+                    ctypes.byref(info),
+                    ctypes.sizeof(info),
                 )
-        except Exception as e:
-            logger.warning("Error configuring Windows Job Object: %s", e)
-            self.close()
+                if not success:
+                    logger.warning("SetInformationJobObject failed with error code %d", ctypes.get_last_error())
+                    self.close()
+                else:
+                    logger.debug(
+                        "Windows Job Object configured with %d MB memory limit and KillOnClose=%s.",
+                        self.memory_limit_mb,
+                        self.kill_on_close,
+                    )
+            except Exception as e:
+                logger.warning("Error configuring Windows Job Object: %s", e)
+                self.close()
 
     def assign_process(self, process: subprocess.Popen) -> bool:
         """Assign a running subprocess to the Job Object."""
-        if not _IS_WINDOWS or not self.job_handle:
-            return False
+        if sys.platform == "win32" and self.job_handle:
+            try:
+                res = _kernel32.AssignProcessToJobObject(self.job_handle, int(process._handle))  # type: ignore[attr-defined]
+                if not res:
+                    err = ctypes.get_last_error()
+                    logger.warning("AssignProcessToJobObject failed for PID %d (error %d)", process.pid, err)
+                    return False
 
-        try:
-            res = _kernel32.AssignProcessToJobObject(self.job_handle, int(process._handle))  # type: ignore[attr-defined]
-            if not res:
-                err = ctypes.get_last_error()
-                logger.warning("AssignProcessToJobObject failed for PID %d (error %d)", process.pid, err)
+                logger.debug("Successfully assigned PID %d to Windows Job Sandbox.", process.pid)
+                return True
+            except Exception as e:
+                logger.warning("Failed to assign process to Job Object: %s", e)
                 return False
-
-            logger.debug("Successfully assigned PID %d to Windows Job Sandbox.", process.pid)
-            return True
-        except Exception as e:
-            logger.warning("Failed to assign process to Job Object: %s", e)
-            return False
+        return False
 
     def close(self) -> None:
         """Close the job handle, automatically killing child processes if kill_on_close is set."""
-        if _IS_WINDOWS and self.job_handle:
+        if sys.platform == "win32" and self.job_handle:
             try:
                 _kernel32.CloseHandle(self.job_handle)
             except Exception as e:
@@ -191,13 +188,13 @@ def run_sandboxed_python_code(
     bootstrap = "import sys; sys.stdout.reconfigure(encoding='utf-8'); sys.stderr.reconfigure(encoding='utf-8'); "
     python_executable = sys.executable
     python_flags = ["-I", "-B"]
-    if _IS_WINDOWS and sys.prefix != sys.base_prefix:
+    if sys.platform == "win32" and sys.prefix != sys.base_prefix:
         # Attach the interpreter itself to the job before letting it read any script.
         python_executable = sys._base_executable  # type: ignore[attr-defined]
         python_flags.append("-S")
         package_paths = list(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
         bootstrap += f"sys.path.extend({package_paths!r}); "
-    if not _IS_WINDOWS:
+    if sys.platform != "win32":
         limit = memory_limit_mb * 1024 * 1024
         bootstrap += f"import resource; resource.setrlimit(resource.RLIMIT_AS, ({limit}, {limit})); "
     bootstrap += "exec(compile(sys.stdin.buffer.read(), '<jarvis-worker>', 'exec'))"  # nosec B102
@@ -205,7 +202,7 @@ def run_sandboxed_python_code(
     deadline = time.monotonic() + remaining_timeout(timeout_seconds)
     try:
         with tempfile.TemporaryDirectory(prefix="jarvis-python-") as scratch, WindowsJobSandbox(memory_limit_mb) as job:
-            if _IS_WINDOWS and not job.job_handle:
+            if sys.platform == "win32" and not job.job_handle:
                 return 1, "", "Sandbox Execution Error: Unable to configure the Windows Job Object."
             env = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
             env.update(
@@ -229,9 +226,9 @@ def run_sandboxed_python_code(
                 errors="replace",
                 cwd=Path(cwd) if cwd else scratch,
                 env=env,
-                start_new_session=not _IS_WINDOWS,
+                start_new_session=sys.platform != "win32",
             ) as proc:
-                if _IS_WINDOWS and not job.assign_process(proc):
+                if sys.platform == "win32" and not job.assign_process(proc):
                     proc.kill()
                     proc.communicate()
                     return 1, "", "Sandbox Execution Error: Unable to attach the worker to the Windows Job Object."
@@ -249,7 +246,7 @@ def run_sandboxed_python_code(
                         except subprocess.TimeoutExpired:
                             input_code = None
                 except (subprocess.TimeoutExpired, ExecutionStopped) as exc:
-                    if _IS_WINDOWS:
+                    if sys.platform == "win32":
                         job.close()
                         proc.kill()
                     else:
