@@ -10,15 +10,19 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+import httpx
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
 try:
     from deepagents import SubAgent, create_deep_agent
-except ImportError:
+except ImportError as exc:
+    _deep_agents_import_error = str(exc)
     create_deep_agent = None  # type: ignore[assignment, misc]
     SubAgent = None  # type: ignore[assignment, misc]
+else:
+    _deep_agents_import_error = None
 
 try:
     from langchain_classic.agents import AgentExecutor, create_tool_calling_agent
@@ -36,9 +40,11 @@ except ImportError:
 from ..assistant.profile_manager import ProfileManager
 from ..assistant.workspace_tools import get_workspace_tools
 from ..config import PERSONAS, PROVIDERS, SystemConfig
+from ..execution_context import ExecutionStopped, current_execution, remaining_timeout
 from ..modules.career import get_career_tools
 from ..modules.outreach import get_outreach_tools
 from ..modules.vision import get_and_clear_annotated_images, get_vision_tools
+from ..tool_state import ToolState, tool_state_scope
 from ..tools.browser import get_browser_tools
 from ..tools.extract import get_extraction_tools
 from ..tools.pyexec import get_and_clear_figure_buffer, python_interpreter
@@ -55,24 +61,37 @@ class ThoughtStepTracer(BaseCallbackHandler):
     def __init__(self) -> None:
         super().__init__()
         self.steps: List[Dict[str, Any]] = []
+        self._running: dict[Any, tuple[str, float]] = {}
 
     def on_tool_start(self, serialized: Dict[str, Any], input_str: str, **kwargs: Any) -> None:
         tool_name = serialized.get("name", "tool")
-        self.steps.append(
-            {"type": "tool_start", "tool": tool_name, "input": input_str, "timestamp": time.strftime("%H:%M:%S")}
-        )
+        self._running[kwargs.get("run_id")] = (tool_name, time.monotonic())
+        self.steps.append({"type": "tool_start", "tool": tool_name, "timestamp": time.strftime("%H:%M:%S")})
 
     def on_tool_end(self, output: str, **kwargs: Any) -> None:
+        self._finish("tool_end", kwargs.get("run_id"))
+
+    def on_tool_error(self, error: BaseException, **kwargs: Any) -> None:
+        self._finish("tool_error", kwargs.get("run_id"))
+
+    def _finish(self, kind: str, run_id: Any) -> None:
+        tool_name, started_at = self._running.pop(run_id, ("tool", time.monotonic()))
         self.steps.append(
             {
-                "type": "tool_end",
-                "output": str(output)[:800] + ("..." if len(str(output)) > 800 else ""),
+                "type": kind,
+                "tool": tool_name,
                 "timestamp": time.strftime("%H:%M:%S"),
+                "duration_ms": round((time.monotonic() - started_at) * 1000),
             }
         )
 
-    def on_tool_error(self, error: BaseException, **kwargs: Any) -> None:
-        self.steps.append({"type": "tool_error", "error": str(error), "timestamp": time.strftime("%H:%M:%S")})
+
+def _bound_model_request(request: httpx.Request) -> None:
+    budget = remaining_timeout(60)
+    timeouts = request.extensions.get("timeout", {})
+    request.extensions["timeout"] = {
+        phase: min(timeouts.get(phase) or budget, budget) for phase in ("connect", "read", "write", "pool")
+    }
 
 
 class JarvisOrchestrator:
@@ -83,9 +102,9 @@ class JarvisOrchestrator:
 
     def __init__(
         self,
-        api_provider: str = "OpenRouter",
+        api_provider: Optional[str] = None,
         api_key: str = "",
-        model_name: str = "openai/gpt-4o",
+        model_name: Optional[str] = None,
         base_url: Optional[str] = None,
         temperature: float = 0.1,
         persona: str = "JARVIS Supreme",
@@ -94,9 +113,11 @@ class JarvisOrchestrator:
         checkpointer: Optional[Any] = None,
         interrupt_on: Optional[Dict[str, Any]] = None,
         enable_guardrails: bool = True,
+        tool_state: Optional[ToolState] = None,
+        session_id: Optional[str] = None,
     ) -> None:
-        cfg = SystemConfig.from_env()
-        self.api_provider = api_provider if api_key else (cfg.api_provider or api_provider)
+        cfg = SystemConfig.from_env(api_provider)
+        self.api_provider = cfg.api_provider
         self.api_key = api_key or cfg.api_key
         self.model_name = model_name or cfg.model_name
         self.base_url = base_url or cfg.base_url or PROVIDERS.get(self.api_provider, {}).get("base_url")
@@ -108,7 +129,8 @@ class JarvisOrchestrator:
         self.interrupt_on = interrupt_on
         self.enable_guardrails = enable_guardrails
         self.guardrails = get_guardrails()
-        self.session_id = f"session_{time.strftime('%Y%m%d_%H%M%S')}"
+        self.session_id = session_id or SessionManager.generate_session_id()
+        self.tool_state = tool_state if tool_state is not None else ToolState()
 
         # Construct Agent Components
         self.llm = self._init_llm()
@@ -126,6 +148,10 @@ class JarvisOrchestrator:
         """Setter for agent_executor supporting legacy executor replacement."""
         self.agent_graph = value
 
+    def verify_mission_output(self, prompt: str) -> str:
+        """Ask the underlying model to verify a result without invoking tools."""
+        return str(self.llm.invoke(prompt).content)
+
     def _init_llm(self) -> ChatOpenAI:
         """Initialize the ChatOpenAI client with custom provider base URL if applicable."""
         kwargs: Dict[str, Any] = {
@@ -134,6 +160,7 @@ class JarvisOrchestrator:
             "temperature": self.temperature,
             "max_retries": 2,
             "timeout": 60,
+            "http_client": httpx.Client(event_hooks={"request": [_bound_model_request]}),
         }
         if self.base_url:
             kwargs["base_url"] = self.base_url
@@ -241,8 +268,8 @@ class JarvisOrchestrator:
                 SubAgent(
                     name="browser_specialist",
                     description=(
-                        "Specialized in autonomous web navigation, element clicking, form submission, "
-                        "data scraping, and browser viewport interaction."
+                        "Specialized in web navigation, element inspection, form previews, "
+                        "and extracting structured data from pages."
                     ),
                     tools=browser_tools,
                     system_prompt=(
@@ -316,13 +343,11 @@ class JarvisOrchestrator:
                 return create_deep_agent(**kwargs)
             except Exception as e:
                 logger.warning(f"Failed to assemble DeepAgent graph, falling back to legacy executor: {e}")
+        else:
+            logger.warning("Deep Agents unavailable. Using the legacy executor: %s", _deep_agents_import_error)
 
         # Fallback: Classic Tool-Calling AgentExecutor
         if create_tool_calling_agent is not None and ChatPromptTemplate is not None:
-            all_tools = list(self.tools)
-            all_tools.extend(get_career_tools())
-            all_tools.extend(get_outreach_tools())
-
             prompt = ChatPromptTemplate.from_messages(
                 [
                     ("system", system_prompt),
@@ -331,14 +356,19 @@ class JarvisOrchestrator:
                     MessagesPlaceholder(variable_name="agent_scratchpad"),
                 ]
             )
-            agent = create_tool_calling_agent(self.llm, all_tools, prompt)
+            agent = create_tool_calling_agent(self.llm, self.tools, prompt)
             return AgentExecutor(
-                agent=agent, tools=all_tools, verbose=True, handle_parsing_errors=True, max_iterations=10
+                agent=agent, tools=self.tools, verbose=True, handle_parsing_errors=True, max_iterations=10
             )
 
         raise RuntimeError("Neither create_deep_agent nor create_tool_calling_agent is available in the environment.")
 
     def run(self, user_input: str, chat_history: List[BaseMessage]) -> Dict[str, Any]:
+        """Run the agent with the current session's tools and artifacts."""
+        with tool_state_scope(self.tool_state):
+            return self._run(user_input, chat_history)
+
+    def _run(self, user_input: str, chat_history: List[BaseMessage]) -> Dict[str, Any]:
         """
         Execute the agent pipeline on user input, returning output, steps, charts, and annotated images.
         Automatically applies sliding-window context compression to avoid token exhaustion.
@@ -408,7 +438,9 @@ class JarvisOrchestrator:
         execution_error = False
         try:
             # Case 1: LangGraph / Deep Agents Compiled Graph
-            if hasattr(self.agent_graph, "invoke") and not isinstance(self.agent_graph, AgentExecutor):
+            if hasattr(self.agent_graph, "invoke") and (
+                AgentExecutor is None or not isinstance(self.agent_graph, AgentExecutor)
+            ):
                 messages: List[BaseMessage] = list(bounded_history)
                 messages.append(HumanMessage(content=user_input))
 
@@ -451,11 +483,13 @@ class JarvisOrchestrator:
             if not output_text:
                 output_text = "I processed your request, but generated an empty response."
 
+        except ExecutionStopped:
+            raise
         except Exception as e:
             execution_error = True
-            logger.error(f"Agent Execution Error: {str(e)}", exc_info=True)
-            output_text = f"An error occurred during agent processing: {str(e)}"
-            tracer.steps.append({"type": "error", "error": str(e), "timestamp": time.strftime("%H:%M:%S")})
+            logger.error("Agent execution failed (%s)", type(e).__name__)
+            output_text = f"An error occurred during agent processing ({type(e).__name__})."
+            tracer.steps.append({"type": "error", "error": type(e).__name__, "timestamp": time.strftime("%H:%M:%S")})
 
         # -----------------------------------------------------------------
         # Stage 2: Output Guardrail Evaluation (Secret Redaction & Integrity)
@@ -486,18 +520,23 @@ class JarvisOrchestrator:
                 )
 
         # Index turn into SQLite WAL & FTS5 full-text memory (Hermes State Engine)
-        try:
-            from .sqlite_session import get_sqlite_memory
+        if current_execution().workspace is None:
+            try:
+                from .sqlite_session import get_sqlite_memory
 
-            tools_called = [s.get("tool", "") for s in tracer.steps if s.get("tool")]
-            store = get_sqlite_memory()
-            session_id = getattr(self, "session_id", "default_session")
-            store.record_turn(session_id=session_id, role="human", content=user_input, persona=self.persona)
-            store.record_turn(
-                session_id=session_id, role="ai", content=output_text, persona=self.persona, tools_called=tools_called
-            )
-        except Exception as e:
-            logger.debug("SQLite FTS5 memory recording skipped: %s", e)
+                tools_called = list(dict.fromkeys(s["tool"] for s in tracer.steps if s["type"] == "tool_start"))
+                store = get_sqlite_memory()
+                session_id = getattr(self, "session_id", "default_session")
+                store.record_turn(session_id=session_id, role="human", content=user_input, persona=self.persona)
+                store.record_turn(
+                    session_id=session_id,
+                    role="ai",
+                    content=output_text,
+                    persona=self.persona,
+                    tools_called=tools_called,
+                )
+            except Exception as e:
+                logger.debug("SQLite FTS5 memory recording skipped (%s)", type(e).__name__)
 
         # Collect any generated plots and annotated images
         figures = get_and_clear_figure_buffer()

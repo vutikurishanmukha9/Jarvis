@@ -4,7 +4,6 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
-from sentence_transformers import util
 
 from src.modules.career.scorer.config import MATCHING_WEIGHTS, MIN_TEXT_LENGTH, TOP_MATCHES
 from src.modules.career.scorer.exceptions import AnalysisError
@@ -136,6 +135,7 @@ def analyze_resume(resume_text: str) -> Tuple[str, List[Tuple[str, float]], floa
         )
 
         # Predict base salary, then adjust by job role
+        salary_engine = "local model"
         try:
             model = model_manager.salary_model
             if hasattr(model, "feature_names_in_"):
@@ -151,6 +151,7 @@ def analyze_resume(resume_text: str) -> Tuple[str, List[Tuple[str, float]], floa
                 base_salary = float(model.predict(feature_vector)[0])
         except Exception as ex:
             logger.warning(f"Model salary prediction fallback used: {ex}")
+            salary_engine = "heuristic fallback"
             base_salary = float(
                 600000
                 + (features["years_experience"] * 250000)
@@ -161,6 +162,7 @@ def analyze_resume(resume_text: str) -> Tuple[str, List[Tuple[str, float]], floa
 
         if base_salary <= 0:
             base_salary = 1200000.0
+            salary_engine = "fixed baseline"
 
         role_multiplier = _get_salary_multiplier(predicted_job)
         predicted_salary = base_salary * role_multiplier
@@ -168,6 +170,7 @@ def analyze_resume(resume_text: str) -> Tuple[str, List[Tuple[str, float]], floa
         # Prepare salary details for response
         salary_details = {
             "predicted_job": predicted_job,
+            "engine": salary_engine,
             "role_multiplier": role_multiplier,
             "features": {
                 "years_experience": features["years_experience"],
@@ -197,6 +200,8 @@ def calculate_jd_resume_match(resume_text: str, jd_text: str) -> Tuple[float, Di
     Returns: (final_score, detailed_results)
     """
     try:
+        from sentence_transformers import util
+
         # Validate inputs
         resume_text = resume_text.strip()
         jd_text = jd_text.strip()

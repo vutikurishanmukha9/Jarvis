@@ -176,7 +176,7 @@ The following table provides the exhaustive file inventory across the entire rep
 | `src/tools/cleaner.py` | Security Layer | Prompt injection filter, hidden CSS, zero-width Unicode sanitizer (formerly `content_sanitizer.py`) |
 | `src/tools/pyexec.py` | Code Execution Sandbox | AST-guarded Python REPL with timeout and figure interception (formerly `python_executor.py`) |
 | `src/tools/web.py` | Web Intelligence | SSRF-guarded web scraper, DuckDuckGo search, and Wikipedia (formerly `web_tools.py`) |
-| `src/tools/browser.py` | Web Automation | Browser navigation, clicking, form submission, and table extraction (formerly `browser_tools.py`) |
+| `src/tools/browser.py` | Web Research | Browser navigation, element inspection, local form previews, and table extraction |
 | `src/tools/doc_rag.py` | Document Intelligence & RAG | Docling multi-format document intelligence engine with FAISS vector RAG (formerly `document_tools.py`) |
 | `src/tools/extract.py` | Grounded Extraction & Visual RAG | Google LangExtract grounded entity extraction and HTML visualization (formerly `extraction_tools.py`) |
 | `docling/` | Document Intelligence Core | Vendored Docling engine providing deep layout parsing, embedded table extraction, and Markdown transformation |
@@ -436,9 +436,9 @@ The following table provides the exhaustive file inventory across the entire rep
   - Rejects dunder traversal: `__subclasses__`, `__globals__`, `__code__`, `__bases__`, `__class__`.
   - Blocks dangerous modules: `os`, `subprocess`, `sys`, `socket`, `ctypes`, `shutil`, `pty`, `commands`, `builtins`, `posix`, `nt`.
 - **Execution Constraints**:
-  - Captures stdout/stderr with a 50KB limit.
-  - Enforces a 30-second execution timeout.
-  - **Figure Interception (`get_and_clear_figure_buffer`)**: Captures active Matplotlib and Plotly figures from memory and transfers them directly to the Streamlit UI.
+  - Runs each script in a separate worker with a 30-second deadline, a 1 GiB memory limit, and an allowlisted environment.
+  - Captures bounded output and returns Matplotlib figures as PNG images for the active session.
+  - The worker runs with the host user's filesystem and network permissions.
 
 ### 7.4. `src/tools/web.py` (SSRF-Protected Web Tools)
 - **Security Guards (`_is_safe_url`)**:
@@ -745,7 +745,7 @@ The test suite contains exhaustive unit and integration tests across all subsyst
 - `test_brave_shields.py`: Tests Brave executable auto-detection, Brave Shields domain filtering, DOM ad-stripping, and `toggle_brave_shields` tool.
 - `test_browser_navigation.py`: Tests browser URL loading, scheme checks, and history navigation.
 - `test_browser_clicking.py`: Tests CSS selector and anchor text click interactions.
-- `test_browser_forms.py`: Tests input field population and form submission.
+- `test_browser_forms.py`: Tests local field preparation and form previews.
 - `test_browser_scraping.py`: Tests table parsing and clean text extraction.
 - `test_browser_interaction.py`: Tests viewport scrolling and screenshot capture.
 - `test_document_parsers.py`: Tests parsing PDF (pypdf), Word, Excel, CSV, JSON, and code files.

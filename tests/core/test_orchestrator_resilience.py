@@ -17,7 +17,8 @@ def test_orchestrator_handles_agent_runtime_exceptions() -> None:
         orchestrator = JarvisOrchestrator(api_key="test_key")
         result = orchestrator.run("Summarize quantum physics", [])
 
-        assert "An error occurred during agent processing: LLM Provider Timeout" in result["output"]
+        assert result["output"] == "An error occurred during agent processing (TimeoutError)."
+        assert "LLM Provider Timeout" not in str(result["steps"])
         assert len(result["steps"]) >= 1
         assert result["steps"][-1]["type"] == "error"
 

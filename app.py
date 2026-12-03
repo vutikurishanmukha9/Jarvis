@@ -4,9 +4,9 @@ Main Streamlit Application Entrypoint.
 """
 
 import logging
-import os
 import sys
-import time
+from hashlib import sha256
+from html import escape
 from pathlib import Path
 
 import pandas as pd
@@ -30,7 +30,8 @@ if str(PROJECT_ROOT) not in sys.path or sys.path[0] != str(PROJECT_ROOT):
 
 # Import Jarvis modules
 from src.assistant.autonomous_runner import AutonomousRunner
-from src.assistant.goal_planner import GoalPlanner
+from src.assistant.goal_planner import GoalPlanner, InvalidMissionPlan
+from src.assistant.mission_store import MissionError, MissionStore
 from src.assistant.profile_manager import ProfileManager
 from src.assistant.workspace_tools import generate_word_document
 from src.config import (
@@ -47,14 +48,16 @@ from src.core.orchestrator import JarvisOrchestrator
 from src.core.session_manager import SessionManager
 from src.modules.career import calculate_deep_ats_metrics, get_resume_skills_categorized, get_salary_and_role_estimate
 from src.modules.outreach import CampaignManager, EmailDispatcher
+from src.modules.outreach.email_dispatcher import review_campaign, smtp_settings
 from src.modules.vision import clear_active_images, register_uploaded_image
 from src.modules.voice import transcribe_voice_directive
-from src.tools.doc_rag import (
-    create_document_retriever_tool,
-    get_files_hash,
-    process_documents_and_build_vector_store,
-)
+from src.tool_state import ToolState
+from src.tools.doc_rag import create_document_retriever_tool, get_files_hash, process_documents_and_build_vector_store
+from src.tools.document_library import DocumentLibrary
+from src.ui.document_panel import choose_collection, render_document_panel
+from src.ui.mission_panel import render_artifacts, review_mission_plan
 from src.ui.styles import APPLE_JARVIS_CSS, render_apple_header
+from src.ui.tool_activity import render_tool_activity
 
 # 1. Page Configuration
 st.set_page_config(page_title="J.A.R.V.I.S. — Super-Intelligence", layout="wide", initial_sidebar_state="expanded")
@@ -65,6 +68,8 @@ st.markdown(APPLE_JARVIS_CSS, unsafe_allow_html=True)
 # 3. Session State Initialization
 if "session_id" not in st.session_state:
     st.session_state.session_id = SessionManager.generate_session_id()
+if "tool_state" not in st.session_state:
+    st.session_state.tool_state = ToolState()
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 if "message_artifacts" not in st.session_state:
@@ -110,9 +115,6 @@ with st.sidebar:
         help=provider_config["api_key_help"],
         placeholder="Paste your API key here...",
     )
-
-    if api_key:
-        os.environ["OPENAI_API_KEY"] = api_key
 
     st.markdown("---")
 
@@ -200,27 +202,38 @@ if uploaded_files:
             doc_files.append(f)
 
 # Register active images
-clear_active_images()
+clear_active_images(st.session_state.tool_state)
 st.session_state.image_summaries = []
 for img in img_files:
-    info = register_uploaded_image(img)
+    info = register_uploaded_image(img, st.session_state.tool_state)
     if info.get("status") == "success":
         st.session_state.image_summaries.append(info)
 
+document_library = DocumentLibrary()
+active_collection, doc_files = choose_collection(document_library, doc_files)
+
 # Process documents if present
-if doc_files:
-    current_hash = get_files_hash(doc_files)
+if doc_files and api_key:
+    embedding_key_hash = sha256(api_key.encode()).hexdigest() if api_provider == "OpenAI" else None
+    current_hash = (get_files_hash(doc_files), api_provider, chunk_size, chunk_overlap, embedding_key_hash)
     if st.session_state.processed_file_hash != current_hash:
         with st.spinner("Processing and vectorizing documents..."):
             v_store, summaries, status_msg = process_documents_and_build_vector_store(
-                doc_files, api_provider=api_provider, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+                doc_files,
+                api_provider=api_provider,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                api_key=api_key,
             )
             st.session_state.vector_store = v_store
             st.session_state.processed_file_hash = current_hash
             st.session_state.document_summaries = summaries
-            st.sidebar.success(status_msg)
+            if v_store is None:
+                st.sidebar.warning(status_msg)
+            else:
+                st.sidebar.success(status_msg)
 else:
-    if st.session_state.vector_store is not None:
+    if st.session_state.processed_file_hash is not None:
         st.session_state.vector_store = None
         st.session_state.processed_file_hash = None
         st.session_state.document_summaries = []
@@ -243,10 +256,10 @@ if st.session_state.document_summaries or st.session_state.image_summaries:
                 if "pages" in doc
                 else (f"{doc.get('rows')} rows" if "rows" in doc else f"{doc.get('size')} B")
             )
-            st.markdown(f"<span class='apple-pill'>{fname} ({extra})</span>", unsafe_allow_html=True)
+            st.text(f"{fname} · {extra} · {doc.get('status', 'unknown')} · {doc.get('engine', 'unknown')}")
         for img in st.session_state.image_summaries:
             st.markdown(
-                f"<span class='apple-pill'>{img.get('filename')} ({img.get('dimensions')})</span>",
+                f"<span class='apple-pill'>{escape(str(img.get('filename')))} ({img.get('dimensions')})</span>",
                 unsafe_allow_html=True,
             )
         st.markdown("</div>", unsafe_allow_html=True)
@@ -274,6 +287,8 @@ try:
         deep_research_mode=deep_research,
         document_tool=document_tool,
         enable_guardrails=enable_guardrails,
+        tool_state=st.session_state.tool_state,
+        session_id=st.session_state.session_id,
     )
 except Exception as e:
     st.error(f"Failed to initialize Jarvis Orchestrator: {str(e)}")
@@ -296,6 +311,8 @@ tab_chat, tab_mission, tab_career, tab_outreach, tab_workspace, tab_profile = st
 # TAB 1: INTELLIGENCE CHAT
 # ==============================================================================
 with tab_chat:
+    render_document_panel(jarvis_engine.llm, num_chunks, enable_guardrails, document_library, active_collection)
+
     # Quick Action Chips
     col_q1, col_q2, col_q3, col_q4 = st.columns(4)
     quick_prompt = None
@@ -325,23 +342,7 @@ with tab_chat:
                 artifacts = st.session_state.message_artifacts[idx]
 
                 # Thought & Tool Inspector
-                steps = artifacts.get("steps", [])
-                if steps:
-                    with st.expander("Thought Process & Tool Telemetry", expanded=False):
-                        for step in steps:
-                            st_type = step.get("type")
-                            t_time = step.get("timestamp", "")
-                            if st_type == "tool_start":
-                                st.markdown(f"**[{t_time}] Executing Tool:** `{step.get('tool')}`")
-                                st.code(
-                                    step.get("input", ""),
-                                    language="python" if "python" in step.get("tool", "") else "text",
-                                )
-                            elif st_type == "tool_end":
-                                st.markdown(f"**[{t_time}] Tool Result:**")
-                                st.caption(step.get("output", ""))
-                            elif st_type in ["tool_error", "error"]:
-                                st.markdown(f"**[{t_time}] Error:** {step.get('error')}")
+                render_tool_activity(artifacts.get("steps", []))
 
                 # Render Figures
                 figures = artifacts.get("figures", [])
@@ -369,7 +370,7 @@ with tab_chat:
                     if chat_res.get("success"):
                         st.session_state.last_chat_audio_hash = chat_audio_hash
                         quick_prompt = chat_res.get("text", "")
-                        st.toast(f'🎙️ Voice Prompt: "{quick_prompt}"', icon="🎙️")
+                        st.toast(f"Transcribed with {chat_res.get('engine', 'the configured engine')}.", icon="🎙️")
                     else:
                         st.error(f"Voice transcription failed: {chat_res.get('error')}")
 
@@ -394,32 +395,7 @@ with tab_chat:
 
                 # Render thought process
                 steps = result.get("steps", [])
-                if steps:
-                    with st.expander("Thought Process & Tool Telemetry", expanded=False):
-                        for step in steps:
-                            st_type = step.get("type")
-                            t_time = step.get("timestamp", "")
-                            if st_type == "tool_start":
-                                st.markdown(f"**[{t_time}] Executing Tool:** `{step.get('tool')}`")
-                                st.code(
-                                    step.get("input", ""),
-                                    language="python" if "python" in step.get("tool", "") else "text",
-                                )
-                            elif st_type == "tool_end":
-                                st.markdown(f"**[{t_time}] Tool Result:**")
-                                st.caption(step.get("output", ""))
-                            elif st_type in ["tool_error", "error"]:
-                                st.markdown(f"**[{t_time}] Error:** {step.get('error')}")
-                            elif st_type == "guardrails_intercept":
-                                st.warning(
-                                    f"**[{t_time}] 🛡️ Guardrails Intercept ({step.get('stage', '').upper()}):** {step.get('action', '').upper()} | Risk: {step.get('risk_score')}"
-                                )
-                                for viol in step.get("violations", []):
-                                    st.caption(f"- {viol}")
-                            elif st_type == "guardrails_verified":
-                                st.caption(
-                                    f"🛡️ Guardrails Verified ({step.get('stage', '').upper()}): Clean ({step.get('latency_ms', 0):.1f}ms)"
-                                )
+                render_tool_activity(steps)
 
                 # Render Figures
                 figures = result.get("figures", [])
@@ -475,29 +451,19 @@ with tab_mission:
     # Preset Goal Trigger
     if preset_goal:
         st.session_state.active_goal_directive = preset_goal
+        st.session_state.mission_goal_textarea = preset_goal
 
     # Voice Directive Input (VoiceStudio ASR Bridge)
-    col_v1, col_v2 = st.columns([3, 1])
-    with col_v1:
-        voice_audio = st.audio_input(
-            "🎙️ Speak Your Directive to JARVIS",
-            key="mission_voice_input",
-            help="Record a voice command using your microphone. J.A.R.V.I.S. transcribes it in real-time using offline faster-whisper.",
-        )
-    with col_v2:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        auto_launch_voice = st.checkbox(
-            "Auto-Launch on Voice",
-            value=False,
-            help="Automatically decompose and execute the goal immediately after voice transcription.",
-        )
-
-    voice_triggered_mission = False
+    voice_audio = st.audio_input(
+        "Speak your mission directive",
+        key="mission_voice_input",
+        help="Jarvis tries local transcription first and can use a configured cloud provider.",
+    )
     if voice_audio is not None:
         audio_bytes = voice_audio.getvalue()
         audio_hash = hash(audio_bytes)
         if st.session_state.get("last_transcribed_audio_hash") != audio_hash:
-            with st.spinner("🎙️ Transcribing voice directive with faster-whisper..."):
+            with st.spinner("Transcribing voice directive..."):
                 transcribe_res = transcribe_voice_directive(
                     audio_bytes,
                     api_key=api_key,
@@ -506,10 +472,9 @@ with tab_mission:
                 if transcribe_res.get("success"):
                     transcribed_cmd = transcribe_res.get("text", "")
                     st.session_state.active_goal_directive = transcribed_cmd
+                    st.session_state.mission_goal_textarea = transcribed_cmd
                     st.session_state.last_transcribed_audio_hash = audio_hash
-                    st.toast(f'🎙️ Transcribed: "{transcribed_cmd}"', icon="🎙️")
-                    if auto_launch_voice:
-                        voice_triggered_mission = True
+                    st.toast(f"Transcribed with {transcribe_res.get('engine', 'the configured engine')}.", icon="🎙️")
                 else:
                     st.error(f"Voice transcription error: {transcribe_res.get('error')}")
 
@@ -526,16 +491,51 @@ with tab_mission:
 
     col_btn1, col_btn2 = st.columns([1, 4])
     with col_btn1:
-        start_mission = st.button("Launch Autonomous Mission", type="primary", use_container_width=True)
-        if voice_triggered_mission:
-            start_mission = True
+        start_mission = st.button("Draft mission plan", type="primary", use_container_width=True)
     with col_btn2:
         if st.button("Reset Mission State", use_container_width=False):
             st.session_state.mission_plan = None
+            st.session_state.pop("mission_draft", None)
             st.session_state.active_goal_directive = ""
+            st.session_state.pop("mission_goal_textarea", None)
             st.rerun()
 
-    # Mission Execution Workflow
+    mission_store = MissionStore()
+    selected_mission_id = None
+    retry_interrupted = False
+    saved_missions = {mission.id: mission for mission in mission_store.list_recent()}
+    shown_mission_id = None
+    if saved_missions:
+        with st.expander("Saved missions and files"):
+            saved_id = st.selectbox(
+                "Saved mission",
+                list(saved_missions),
+                format_func=lambda item: (
+                    f"{saved_missions[item].goal} · {saved_missions[item].plan['status']} · {item[:8]}"
+                ),
+            )
+            shown_mission_id = saved_id
+            interrupted = any(
+                task.get("status") in {"in_progress", "needs_review"}
+                for task in saved_missions[saved_id].plan.get("tasks", [])
+            ) or mission_store.is_cancelled(saved_id)
+            required_hash = saved_missions[saved_id].plan.get("input_hash")
+            inputs_changed = required_hash is not None and required_hash != get_files_hash(doc_files)
+            if inputs_changed:
+                st.warning("Open the original document collection or upload the original files to resume.")
+            if interrupted:
+                retry_interrupted = st.checkbox("I reviewed the interrupted task and want to retry it")
+            if saved_missions[saved_id].plan.get("status") != "completed":
+                if st.button("Resume mission", disabled=inputs_changed or (interrupted and not retry_interrupted)):
+                    selected_mission_id = saved_id
+                if st.button("Request cancellation"):
+                    try:
+                        mission_store.request_cancel(saved_id)
+                        st.success("Cancellation requested.")
+                    except MissionError as exc:
+                        st.info(str(exc))
+            render_artifacts(mission_store, saved_id)
+
     if start_mission and goal_input.strip():
         # 1. Decompose Goal into Subtask DAG
         with st.spinner("Decomposing goal into structured subtasks..."):
@@ -546,11 +546,36 @@ with tab_mission:
             if st.session_state.document_summaries:
                 doc_context = f"Uploaded Documents: {[d.get('filename') for d in st.session_state.document_summaries]}"
 
-            plan = planner.plan_goal(goal_input.strip(), context=doc_context)
-            st.session_state.mission_plan = plan
+            try:
+                plan = planner.plan_goal(goal_input.strip(), context=doc_context)
+                if doc_files:
+                    plan["input_hash"] = get_files_hash(doc_files)
+                    plan["required_inputs"] = [
+                        doc["filename"]
+                        for doc in st.session_state.document_summaries
+                        if doc["status"] == "indexed" or doc["status"].startswith("partial")
+                    ]
+                st.session_state.mission_draft = (goal_input.strip(), plan)
+            except InvalidMissionPlan as exc:
+                st.error(f"Invalid mission plan: {exc}")
 
-        # 2. Autonomous Multi-Step Execution Runner
-        plan_container = st.empty()
+    if draft := st.session_state.get("mission_draft"):
+        draft_goal, draft_plan = draft
+        st.text(draft_goal)
+        indexed = {
+            doc["filename"]
+            for doc in st.session_state.document_summaries
+            if doc["status"] == "indexed" or doc["status"].startswith("partial")
+        }
+        if reviewed := review_mission_plan(draft_plan, indexed):
+            if draft_plan.get("input_hash") and draft_plan["input_hash"] != get_files_hash(doc_files):
+                st.error("The indexed inputs changed. Draft a new plan using the current files.")
+            else:
+                selected_mission_id = mission_store.create(draft_goal, reviewed)
+                st.session_state.pop("mission_draft")
+
+    if selected_mission_id:
+        st.caption(f"Mission ID {selected_mission_id}")
         progress_bar = st.progress(0)
         status_text = st.empty()
 
@@ -563,18 +588,25 @@ with tab_mission:
 
         runner = AutonomousRunner(orchestrator=jarvis_engine, step_callback=update_ui_callback)
 
-        with st.spinner("Auto-JARVIS executing mission subtasks autonomously..."):
-            mission_result = runner.execute_plan(st.session_state.mission_plan, goal_input.strip())
-            st.session_state.mission_plan = mission_result.get("plan")
-            st.session_state.mission_history.append(
-                {
-                    "goal": goal_input.strip(),
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "summary": mission_result.get("final_summary", ""),
-                }
-            )
-            progress_bar.progress(1.0)
-            status_text.success("Mission completed successfully!")
+        with st.spinner("Executing saved mission..."):
+            try:
+                mission = mission_store.get(selected_mission_id)
+                mission_result = runner.execute_saved_mission(
+                    mission_store, selected_mission_id, retry_interrupted=retry_interrupted
+                )
+            except (InvalidMissionPlan, MissionError) as exc:
+                status_text.error(str(exc))
+            else:
+                st.session_state.mission_plan = mission_result["plan"]
+                st.session_state.mission_history.append(
+                    {"id": selected_mission_id, "goal": mission.goal, "summary": mission_result["final_summary"]}
+                )
+                mission_status = mission_result["plan"]["status"]
+                if mission_status == "completed":
+                    progress_bar.progress(1.0)
+                    status_text.success("Mission completed successfully!")
+                else:
+                    status_text.warning(f"Mission status: {mission_status.replace('_', ' ')}")
 
     # Display Active Mission Checklist & Progress
     if st.session_state.mission_plan:
@@ -604,6 +636,8 @@ with tab_mission:
         st.markdown("---")
         st.markdown("### **Mission Deliverables & Executive Briefing**")
         st.markdown(latest.get("summary", ""))
+        if latest.get("id") and latest["id"] != shown_mission_id:
+            render_artifacts(mission_store, latest["id"])
 
 # ==============================================================================
 # TAB 3: CAREER & ATS STUDIO
@@ -694,6 +728,9 @@ with tab_career:
 
         # Market Compensation & Role Prediction
         sal = role.get("salary_estimate", {})
+        st.caption(f"Salary estimate mode · {role.get('engine', 'unavailable')}")
+        if role.get("error"):
+            st.info(role["error"])
         if sal and "range" in sal:
             curr = sal.get("currency", "₹")
             st.markdown(
@@ -853,32 +890,48 @@ with tab_outreach:
                 st.markdown(
                     f"<div class='apple-card'>"
                     f"<strong>Recipient Metadata:</strong><br>"
-                    f"• Email: <code>{curr_rec.get('email')}</code><br>"
-                    f"• Name: <strong>{curr_rec.get('firstName', '')}</strong><br>"
-                    f"• Company: <strong>{curr_rec.get('company', '')}</strong><br>"
-                    f"• Role: <strong>{curr_rec.get('role', '')}</strong>"
+                    f"• Email: <code>{escape(str(curr_rec.get('email')))}</code><br>"
+                    f"• Name: <strong>{escape(str(curr_rec.get('firstName', '')))}</strong><br>"
+                    f"• Company: <strong>{escape(str(curr_rec.get('company', '')))}</strong><br>"
+                    f"• Role: <strong>{escape(str(curr_rec.get('role', '')))}</strong>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
             with col_pv2:
                 st.markdown(
                     f"<div class='apple-card'>"
-                    f"<strong>Subject:</strong> {rend_subj}<br><br>"
-                    f"<div style='white-space: pre-wrap; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 0.9rem;'>{rend_body}</div>"
+                    f"<strong>Subject:</strong> {escape(rend_subj)}<br><br>"
+                    f"<div style='white-space: pre-wrap; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 0.9rem;'>{escape(rend_body)}</div>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
 
         # Campaign Dispatch Controls
         st.markdown("---")
-        col_dc1, col_dc2 = st.columns([2, 1])
-        with col_dc1:
-            is_simulated = st.checkbox(
-                "Safe Simulation Mode (Dry-run with preview validation & Excel audit logs, no live emails sent)",
-                value=True,
-            )
-        with col_dc2:
-            dispatch_btn = st.button("Execute Outreach Campaign", type="primary", use_container_width=True)
+        is_simulated = st.checkbox("Simulate delivery", value=True)
+        smtp_config = smtp_settings() if not is_simulated else {}
+        tags = {"candidateName": user_name, "portfolioUrl": "https://linkedin.com"}
+        approval = ""
+        retry_unknown = False
+        if not is_simulated and smtp_config:
+            digest, messages = review_campaign(subj_input, body_input, parsed_records, tags, smtp_config["from_email"])
+            with st.expander("Review every outgoing message", expanded=True):
+                st.text(f"Sender {smtp_config['from_email']}")
+                for recipient, subject, body in messages:
+                    st.text(f"To {recipient}\nSubject {subject}\n\n{body}")
+                if st.checkbox("I approve these exact messages and recipients", key=f"outreach_{digest}"):
+                    approval = digest
+                    retry_unknown = st.checkbox(
+                        "I checked prior outcomes and approve retrying unknown deliveries",
+                        key=f"outreach_retry_{digest}",
+                    )
+        elif not is_simulated:
+            st.info("Configure JARVIS_SMTP_HOST and JARVIS_SMTP_FROM_EMAIL to review live delivery.")
+        dispatch_btn = st.button(
+            "Run simulation" if is_simulated else "Send reviewed messages",
+            type="primary",
+            disabled=not is_simulated and not approval,
+        )
 
         if dispatch_btn:
             if not parsed_records:
@@ -889,20 +942,17 @@ with tab_outreach:
                         subject_template=subj_input,
                         body_template=body_input,
                         recipients=parsed_records,
-                        global_tags={"candidateName": user_name, "portfolioUrl": "https://linkedin.com"},
+                        global_tags=tags,
                         simulated=is_simulated,
+                        smtp_config=smtp_config,
+                        approval=approval,
+                        retry_unknown=retry_unknown,
                     )
                     st.session_state.last_outreach_result = res
 
         if "last_outreach_result" in st.session_state:
             ores = st.session_state.last_outreach_result
-            st.markdown(
-                f"<div class='apple-card'>"
-                f"<strong>Campaign Status: <span class='apple-badge green'>COMPLETED ({ores.get('sent')}/{ores.get('total')} Sent)</span></strong><br>"
-                f"<span style='color:#A1A1A6; font-size:0.9rem;'>{ores.get('message')}</span>"
-                f"</div>",
-                unsafe_allow_html=True,
-            )
+            st.text(ores.get("message", ""))
             if ores.get("delivery_logs"):
                 st.dataframe(pd.DataFrame(ores.get("delivery_logs")))
 
@@ -976,7 +1026,12 @@ with tab_workspace:
             st.rerun()
 
     ws_files = list(WORKSPACE_DIR.rglob("*"))
-    actual_files = [f for f in ws_files if f.is_file()]
+    workspace_root = WORKSPACE_DIR.resolve()
+    actual_files = [
+        path
+        for path in ws_files
+        if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(workspace_root)
+    ]
 
     if not actual_files:
         st.info(
@@ -998,13 +1053,13 @@ with tab_workspace:
                             "Download",
                             data=file_bytes,
                             file_name=f.name,
-                            key=f"dl_{f.name}_{f.stat().st_mtime}",
+                            key=f"dl_{f.relative_to(WORKSPACE_DIR).as_posix()}",
                             use_container_width=True,
                         )
                 except Exception as e:
                     st.caption(f"Cannot read: {str(e)}")
             with col_f3:
-                if st.button("Preview", key=f"prev_{f.name}"):
+                if st.button("Preview", key=f"prev_{f.relative_to(WORKSPACE_DIR).as_posix()}"):
                     if f.suffix.lower() in [".txt", ".md", ".py", ".json", ".csv"]:
                         with open(f, "r", encoding="utf-8", errors="ignore") as pf:
                             st.code(

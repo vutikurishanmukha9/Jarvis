@@ -79,6 +79,7 @@ logs/
 *.log
 workspace/*
 !workspace/.gitkeep
+private-workspaces/
 *.db
 *.db-wal
 *.db-shm

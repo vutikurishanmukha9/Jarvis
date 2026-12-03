@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from langchain_core.tools import BaseTool, tool
 
-from src.assistant.workspace_tools import _resolve_workspace_path
+from src.assistant.workspace_tools import _resolve_workspace_path, save_workspace_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -164,8 +164,7 @@ def save_grounded_visualization(
     html_content = lx.visualize(doc)
     html_str = getattr(html_content, "data", html_content) if hasattr(html_content, "data") else str(html_content)
 
-    with open(target_path, "w", encoding="utf-8") as f:
-        f.write(html_str)
+    save_workspace_artifact(target_path, lambda path: path.write_text(html_str, encoding="utf-8"))
 
     logger.info(f"Saved LangExtract visualization to workspace: {target_path.name}")
     return target_path.name

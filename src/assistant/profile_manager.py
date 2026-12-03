@@ -20,6 +20,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ..config import ASSISTANT_DIR, DEFAULT_ASSISTANT_NAME, DEFAULT_USER_NAME
+from ..execution_context import private_data_file
 
 logger = logging.getLogger(__name__)
 
@@ -46,12 +47,13 @@ class ProfileManager:
     @staticmethod
     def load_profile() -> Dict[str, Any]:
         """Load user profile from disk or initialize with defaults."""
-        if not PROFILE_FILE.exists():
+        path = private_data_file(PROFILE_FILE)
+        if not path.exists():
             ProfileManager.save_profile(DEFAULT_PROFILE)
             return DEFAULT_PROFILE.copy()
 
         try:
-            with open(PROFILE_FILE, "r", encoding="utf-8") as f:
+            with path.open(encoding="utf-8") as f:
                 data = json.load(f)
             # Merge with defaults for any missing keys
             profile = DEFAULT_PROFILE.copy()
@@ -67,10 +69,12 @@ class ProfileManager:
         with _profile_lock:
             for attempt in range(5):
                 try:
-                    temporary_path = PROFILE_FILE.with_suffix(".tmp")
+                    path = private_data_file(PROFILE_FILE)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temporary_path = path.with_suffix(".tmp")
                     with open(temporary_path, "w", encoding="utf-8") as f:
                         json.dump(profile_data, f, indent=2, ensure_ascii=False)
-                    temporary_path.replace(PROFILE_FILE)
+                    temporary_path.replace(path)
                     return True
                 except Exception as e:
                     if attempt == 4:
@@ -87,10 +91,12 @@ class ProfileManager:
         with _profile_lock:
             for attempt in range(5):
                 try:
-                    temporary_path = MEMORY_FILE.with_suffix(".tmp")
+                    path = private_data_file(MEMORY_FILE)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temporary_path = path.with_suffix(".tmp")
                     with open(temporary_path, "w", encoding="utf-8") as f:
                         json.dump(memories, f, indent=2, ensure_ascii=False)
-                    temporary_path.replace(MEMORY_FILE)
+                    temporary_path.replace(path)
                     return True
                 except Exception as e:
                     if attempt == 4:
@@ -102,10 +108,11 @@ class ProfileManager:
     @staticmethod
     def load_memories() -> List[Dict[str, Any]]:
         """Load persistent long-term memories."""
-        if not MEMORY_FILE.exists():
+        path = private_data_file(MEMORY_FILE)
+        if not path.exists():
             return []
         try:
-            content = MEMORY_FILE.read_text(encoding="utf-8").strip()
+            content = path.read_text(encoding="utf-8").strip()
             if not content:
                 return []
             memories = json.loads(content)

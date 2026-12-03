@@ -6,7 +6,7 @@ from src.core.orchestrator import ThoughtStepTracer
 
 
 def test_thought_step_tracer_tool_lifecycle():
-    """Verify tracer records tool start, end, and parameter inputs."""
+    """Verify tracer records outcomes without tool payloads."""
     tracer = ThoughtStepTracer()
     assert tracer.steps == []
 
@@ -16,7 +16,7 @@ def test_thought_step_tracer_tool_lifecycle():
     start_step = tracer.steps[0]
     assert start_step["type"] == "tool_start"
     assert start_step["tool"] == "duckduckgo_search"
-    assert "quantum computing" in start_step["input"]
+    assert "input" not in start_step
     assert "timestamp" in start_step
 
     # 2. Simulate on_tool_end
@@ -24,7 +24,8 @@ def test_thought_step_tracer_tool_lifecycle():
     assert len(tracer.steps) == 2
     end_step = tracer.steps[1]
     assert end_step["type"] == "tool_end"
-    assert "topological qubit" in end_step["output"]
+    assert end_step["tool"] == "duckduckgo_search"
+    assert "output" not in end_step
 
 
 def test_thought_step_tracer_error_interception():
@@ -36,15 +37,15 @@ def test_thought_step_tracer_error_interception():
     assert len(tracer.steps) == 2
     err_step = tracer.steps[1]
     assert err_step["type"] == "tool_error"
-    assert "undefined_library" in err_step["error"]
+    assert err_step["tool"] == "python_interpreter"
+    assert "error" not in err_step
 
 
-def test_thought_step_tracer_output_truncation():
-    """Verify that very long tool outputs are truncated to 800 chars in thought steps."""
+def test_thought_step_tracer_does_not_retain_output():
     tracer = ThoughtStepTracer()
     long_output = "X" * 2000
     tracer.on_tool_end(long_output)
 
     assert len(tracer.steps) == 1
-    assert len(tracer.steps[0]["output"]) <= 805
-    assert tracer.steps[0]["output"].endswith("...")
+    assert "output" not in tracer.steps[0]
+    assert tracer.steps[0]["duration_ms"] >= 0

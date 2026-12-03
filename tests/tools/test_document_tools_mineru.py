@@ -159,7 +159,7 @@ def test_parse_document_with_mineru_fallback_status() -> None:
 
 
 def test_create_mineru_document_tool(tmp_path: Path) -> None:
-    """Validate that create_mineru_document_tool generates an invokable LangChain tool."""
+    """Validate parsing through a workspace-relative path."""
     tool = create_mineru_document_tool()
     assert tool.name == "parse_scientific_document"
 
@@ -180,11 +180,15 @@ def test_create_mineru_document_tool(tmp_path: Path) -> None:
     def mock_runner(file_name: str, content_bytes: bytes, **kwargs: Any) -> Optional[Tuple[str, Dict[str, Any]]]:
         return sample_md, sample_meta
 
-    with patch.object(convert_document_with_mineru, "_runner", mock_runner, create=True):
-        output = tool.invoke(str(test_file))
+    with (
+        patch("src.assistant.workspace_tools.WORKSPACE_DIR", tmp_path),
+        patch.object(convert_document_with_mineru, "_runner", mock_runner, create=True),
+    ):
+        output = tool.invoke("paper.pdf")
         assert "=== MinerU Document Analysis: paper.pdf" in output
         assert "Einstein field equations" in output
         assert "G_{\\mu\\nu}" in output
+        assert "Use a workspace-relative document path" in tool.invoke(str(test_file))
 
 
 def test_create_mineru_document_tool_missing_file() -> None:

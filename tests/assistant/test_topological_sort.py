@@ -3,7 +3,9 @@ Tests for Kahn's topological sort algorithm, handling linear chains, fork-join D
 disconnected subgraphs, deterministic tie-breaking, and cycle detection.
 """
 
-from src.assistant.goal_planner import topological_sort
+import pytest
+
+from src.assistant.goal_planner import InvalidMissionPlan, topological_sort
 
 
 def test_topological_sort_empty_and_single():
@@ -56,35 +58,41 @@ def test_topological_sort_disconnected_trees():
     assert ids.index("task_c") < ids.index("task_d")
 
 
-def test_topological_sort_direct_cycle_fallback():
-    """Verify direct 2-node cycle A -> B -> A triggers graceful fallback."""
+def test_topological_sort_direct_cycle_rejected():
     tasks = [
         {"id": "task_1", "depends_on": ["task_2"]},
         {"id": "task_2", "depends_on": ["task_1"]},
     ]
-    # Cycle detected: should return original order fallback
-    result = topological_sort(tasks)
-    assert len(result) == 2
-    assert result[0]["id"] == "task_1"
-    assert result[1]["id"] == "task_2"
+    with pytest.raises(InvalidMissionPlan, match="cycle"):
+        topological_sort(tasks)
 
 
-def test_topological_sort_deep_cycle_fallback():
-    """Verify 3-node cycle A -> B -> C -> A triggers graceful fallback."""
+def test_topological_sort_deep_cycle_rejected():
     tasks = [
         {"id": "task_1", "depends_on": ["task_3"]},
         {"id": "task_2", "depends_on": ["task_1"]},
         {"id": "task_3", "depends_on": ["task_2"]},
     ]
-    result = topological_sort(tasks)
-    assert len(result) == 3
+    with pytest.raises(InvalidMissionPlan, match="cycle"):
+        topological_sort(tasks)
 
 
 def test_topological_sort_self_dependency():
-    """Verify self-dependency A -> A triggers fallback."""
     tasks = [{"id": "task_1", "depends_on": ["task_1"]}, {"id": "task_2", "depends_on": []}]
-    result = topological_sort(tasks)
-    assert len(result) == 2
+    with pytest.raises(InvalidMissionPlan, match="cycle"):
+        topological_sort(tasks)
+
+
+@pytest.mark.parametrize(
+    ("tasks", "message"),
+    [
+        ([{"id": "same"}, {"id": "same"}], "unique"),
+        ([{"id": "task_1", "depends_on": ["unknown"]}], "missing prerequisite"),
+    ],
+)
+def test_topological_sort_rejects_invalid_references(tasks, message):
+    with pytest.raises(InvalidMissionPlan, match=message):
+        topological_sort(tasks)
 
 
 def test_topological_sort_deterministic_alphabetical():

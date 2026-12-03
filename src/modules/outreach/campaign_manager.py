@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from ...config import OUTREACH_DIR
+from ...execution_context import private_data_file
 
 logger = logging.getLogger(__name__)
 
@@ -275,27 +276,30 @@ class CampaignManager:
         """Save campaign delivery record to persistent JSON store."""
         try:
             with _campaign_log_lock:
+                path = private_data_file(CAMPAIGNS_LOG_FILE)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 records = []
-                if CAMPAIGNS_LOG_FILE.exists():
-                    with open(CAMPAIGNS_LOG_FILE, "r", encoding="utf-8") as f:
+                if path.exists():
+                    with path.open(encoding="utf-8") as f:
                         records = json.load(f)
                 if not isinstance(records, list):
                     raise ValueError("Campaign history must be a JSON list.")
                 records.append(campaign_data)
-                temporary_path = CAMPAIGNS_LOG_FILE.with_suffix(".tmp")
+                temporary_path = path.with_suffix(".tmp")
                 with open(temporary_path, "w", encoding="utf-8") as f:
                     json.dump(records, f, indent=2, ensure_ascii=False)
-                temporary_path.replace(CAMPAIGNS_LOG_FILE)
+                temporary_path.replace(path)
         except Exception as e:
             logger.error(f"Failed to save campaign record: {e}")
 
     @staticmethod
     def get_campaign_history() -> List[Dict[str, Any]]:
         """Retrieve all recorded campaigns."""
-        if not CAMPAIGNS_LOG_FILE.exists():
+        path = private_data_file(CAMPAIGNS_LOG_FILE)
+        if not path.exists():
             return []
         try:
-            with open(CAMPAIGNS_LOG_FILE, "r", encoding="utf-8") as f:
+            with path.open(encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return []

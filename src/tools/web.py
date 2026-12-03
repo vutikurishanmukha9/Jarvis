@@ -9,14 +9,18 @@ limits response size, and restricts redirect chains.
 import ipaddress
 import logging
 import socket
+import time
+from contextlib import contextmanager
 from typing import List
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlsplit
 
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import BaseTool, tool
 
+from ..execution_context import ExecutionStopped, current_execution, remaining_timeout
 from .cleaner import sanitize_scraped_content
 
 logger = logging.getLogger(__name__)
@@ -40,71 +44,125 @@ BLOCKED_IP_NETWORKS = [
 ]
 
 
-def _validate_url(url: str) -> str:
-    """
-    Validate a URL for security before fetching.
-    Returns an error string if the URL is rejected, empty string if safe.
-    """
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return f"Invalid URL format: '{url}'"
-
-    # 1. Scheme validation
+def _resolve_public_url(url: str):
+    parsed = urlsplit(url)
     if parsed.scheme not in ALLOWED_SCHEMES:
-        return f"Blocked URL scheme '{parsed.scheme}://'. Only {', '.join(ALLOWED_SCHEMES)} are allowed."
+        raise ValueError(f"Blocked URL scheme '{parsed.scheme}://'. Only HTTP and HTTPS are allowed.")
 
-    # 2. Hostname must exist
     hostname = parsed.hostname
-    if not hostname:
-        return f"URL has no hostname: '{url}'"
+    if not hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL requires a hostname and must not contain credentials.")
+    hostname = hostname.encode("idna").decode("ascii")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-    # 3. DNS resolution and private IP check
     try:
-        addr_infos = socket.getaddrinfo(hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
-        for _family, _, _, _, sockaddr in addr_infos:
-            ip = ipaddress.ip_address(sockaddr[0])
-            for network in BLOCKED_IP_NETWORKS:
-                if ip in network:
-                    return (
-                        f"Blocked: URL '{hostname}' resolves to private/internal IP {ip}. "
-                        f"Fetching internal network resources is not permitted."
-                    )
-    except socket.gaierror:
-        return f"DNS resolution failed for hostname: '{hostname}'"
-    except Exception as e:
-        return f"URL validation error for '{hostname}': {str(e)}"
+        addr_infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"DNS resolution failed for hostname: '{hostname}'") from exc
+    addresses = []
+    for _, _, _, _, sockaddr in addr_infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast or any(ip in network for network in BLOCKED_IP_NETWORKS):
+            raise ValueError(f"Blocked: URL '{hostname}' resolves to a private/internal IP or non-public address.")
+        addresses.append(str(ip))
+    if not addresses:
+        raise ValueError("No public address was returned for the URL.")
+    return parsed, hostname, port, list(dict.fromkeys(addresses))
 
-    return ""  # Safe
+
+def _validate_url(url: str) -> str:
+    try:
+        _resolve_public_url(url)
+    except ValueError as exc:
+        return str(exc)
+    return ""
 
 
-def _fetch_with_safe_redirects(url: str, headers: dict) -> requests.Response:
-    """Fetch a URL while validating every redirect destination against SSRF."""
+@contextmanager
+def _public_response(parsed, hostname, port, addresses, headers, budget):
+    host_header = f"[{hostname}]" if ":" in hostname else hostname
+    if parsed.port is not None:
+        host_header = f"{host_header}:{port}"
+    request_headers = {**headers, "Host": host_header, "Accept-Encoding": "identity"}
+    target = parsed.path or "/"
+    if parsed.query:
+        target += f"?{parsed.query}"
+    response = None
+    last_connection_error = None
+    for address in addresses:
+        # Connect to the checked address, while verifying the original certificate hostname.
+        if parsed.scheme == "https":
+            pool = urllib3.HTTPSConnectionPool(
+                address,
+                port,
+                server_hostname=hostname,
+                assert_hostname=hostname,
+                cert_reqs="CERT_REQUIRED",
+                ca_certs=requests.certs.where(),
+            )
+        else:
+            pool = urllib3.HTTPConnectionPool(address, port)
+        try:
+            response = pool.urlopen(
+                "GET",
+                requests.utils.requote_uri(target),
+                headers=request_headers,
+                retries=False,
+                redirect=False,
+                preload_content=False,
+                timeout=urllib3.Timeout(total=budget(), connect=3, read=3),
+            )
+        except (urllib3.exceptions.NewConnectionError, urllib3.exceptions.ConnectTimeoutError) as exc:
+            last_connection_error = exc
+            pool.close()
+            continue
+        except BaseException:
+            pool.close()
+            raise
+        try:
+            yield response
+        finally:
+            response.close()
+            pool.close()
+        return
+    raise ValueError("Could not connect to a validated public address.") from last_connection_error
+
+
+def fetch_public_page(url: str, headers: dict) -> tuple[str, str]:
+    """Read a bounded public page with a shared redirect and response policy."""
+    deadline = time.monotonic() + remaining_timeout(15)
+
+    def budget() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout("Web request time limit exceeded.")
+        return remaining_timeout(remaining)
+
     current_url = url
     for redirect_count in range(MAX_REDIRECTS + 1):
-        validation_error = _validate_url(current_url)
-        if validation_error:
-            raise ValueError(validation_error)
-
-        response = requests.get(
-            current_url,
-            headers=headers,
-            timeout=12,
-            allow_redirects=False,
-            stream=True,
-        )
-        if not response.is_redirect:
-            return response
-
-        if redirect_count == MAX_REDIRECTS:
-            response.close()
-            raise ValueError(f"Too many redirects. Maximum allowed: {MAX_REDIRECTS}.")
-        location = response.headers.get("Location")
-        if not location:
-            response.close()
-            raise ValueError("Redirect response did not contain a Location header.")
-        current_url = requests.compat.urljoin(current_url, location)
-        response.close()
+        budget()
+        parsed, hostname, port, addresses = _resolve_public_url(current_url)
+        with _public_response(parsed, hostname, port, addresses, headers, budget) as response:
+            if response.status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
+                if redirect_count == MAX_REDIRECTS:
+                    raise ValueError(f"Too many redirects. Maximum allowed: {MAX_REDIRECTS}.")
+                current_url = urljoin(current_url, response.headers["Location"])
+                continue
+            if not 200 <= response.status < 300:
+                raise ValueError(f"Website returned HTTP {response.status}.")
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > MAX_RESPONSE_BYTES:
+                raise ValueError(f"Response too large. Maximum allowed: {MAX_RESPONSE_BYTES // 1024}KB.")
+            content = bytearray()
+            for chunk in response.stream(16_384, decode_content=True):
+                budget()
+                content.extend(chunk)
+                if len(content) > MAX_RESPONSE_BYTES:
+                    raise ValueError(f"Response exceeded {MAX_RESPONSE_BYTES // 1024}KB.")
+            encoding = requests.utils.get_encoding_from_headers(response.headers) or "utf-8"
+            return content.decode(encoding, errors="replace"), current_url
 
     raise ValueError("Redirect handling failed unexpectedly.")
 
@@ -156,35 +214,15 @@ def read_webpage_content(url: str) -> str:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        resp = _fetch_with_safe_redirects(url, headers)
-        resp.raise_for_status()
-
-        # Check content size before reading full body
-        content_length = resp.headers.get("Content-Length")
-        if content_length and int(content_length) > MAX_RESPONSE_BYTES:
-            return (
-                f"[Security] Response too large ({int(content_length) // 1024}KB). "
-                f"Maximum allowed: {MAX_RESPONSE_BYTES // 1024}KB."
-            )
-
-        # Read incrementally; accessing ``resp.content`` would download an unbounded body.
-        chunks = []
-        total_bytes = 0
-        for chunk in resp.iter_content(chunk_size=16_384):
-            if not chunk:
-                continue
-            total_bytes += len(chunk)
-            if total_bytes > MAX_RESPONSE_BYTES:
-                return f"[Security] Response exceeded {MAX_RESPONSE_BYTES // 1024}KB."
-            chunks.append(chunk)
-        content = b"".join(chunks)
-        text = content.decode("utf-8", errors="ignore")
+        text, url = fetch_public_page(url, headers)
 
         soup = BeautifulSoup(text, "html.parser")
         title = soup.title.string.strip() if soup.title and soup.title.string else url
         sanitized_content = sanitize_scraped_content(text, max_length=4000)
 
         return f"=== Web Page: {title} ===\nURL: {url}\n\n{sanitized_content}"
+    except ExecutionStopped:
+        raise
     except Exception as e:
         logger.error(f"Error fetching URL {url}: {str(e)}")
         return f"Failed to retrieve web page from '{url}': {str(e)}"
@@ -216,10 +254,7 @@ def scrape_web_adaptive(url: str, css_selector: str = "body") -> str:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        resp = _fetch_with_safe_redirects(url, headers)
-        resp.raise_for_status()
-
-        html_text = resp.content.decode("utf-8", errors="ignore")
+        html_text, url = fetch_public_page(url, headers)
         soup = BeautifulSoup(html_text, "html.parser")
         page_title = soup.title.string.strip() if soup.title and soup.title.string else url
 
@@ -274,6 +309,8 @@ def crawl_web_dynamic(url: str, css_selector: str = "") -> str:
         url: Complete HTTP or HTTPS web address.
         css_selector: Optional CSS selector to focus extraction on a specific container.
     """
+    if current_execution().owner != "local" or current_execution().workspace is not None:
+        return scrape_web_adaptive.func(url, css_selector or "body")
     validation_err = _validate_url(url)
     if validation_err:
         return f"[Security Blocked] {validation_err}"
@@ -359,12 +396,12 @@ def map_website_urls(root_url: str, search_query: str = "") -> str:
 
         # 1. Check if Firecrawl API key is present
         api_key = os.environ.get("FIRECRAWL_API_KEY")
-        if api_key:
+        if api_key and current_execution().owner == "local":
             try:
                 endpoint = os.environ.get("FIRECRAWL_BASE_URL", "https://api.firecrawl.dev/v1/map")
                 headers = {"Authorization": f"Bearer {api_key}"}
                 payload = {"url": root_url, "search": search_query}
-                with httpx.Client(timeout=20.0) as client:
+                with httpx.Client(timeout=remaining_timeout(20)) as client:
                     resp = client.post(endpoint, json=payload, headers=headers)
                     data = resp.json()
                 if data.get("success"):
@@ -382,10 +419,8 @@ def map_website_urls(root_url: str, search_query: str = "") -> str:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        resp = _fetch_with_safe_redirects(root_url, headers)
-        resp.raise_for_status()
-
-        soup = BeautifulSoup(resp.content, "html.parser")
+        html_text, root_url = fetch_public_page(root_url, headers)
+        soup = BeautifulSoup(html_text, "html.parser")
         parsed_root = urlparse(root_url)
         base_domain = parsed_root.netloc.lower()
 

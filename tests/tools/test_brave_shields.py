@@ -122,11 +122,14 @@ def test_navigate_to_url_with_brave_shields_active() -> None:
         "<p>Real news report here.</p></body></html>"
     )
 
-    with patch("src.tools.browser._validate_url", return_value=None):
-        with patch("requests.get") as mock_get:
+    with patch("src.tools.web.socket.getaddrinfo", return_value=[(0, 0, 0, "", ("93.184.216.34", 0))]):
+        with patch("src.tools.web._public_response") as mock_get:
             mock_resp = MagicMock()
             mock_resp.text = page_with_ads
-            mock_resp.raise_for_status.return_value = None
+            mock_resp.status = 200
+            mock_resp.headers = {}
+            mock_resp.stream.return_value = [mock_resp.text.encode()]
+            mock_resp.__enter__.return_value = mock_resp
             mock_get.return_value = mock_resp
 
             nav_res = navigate_to_url.invoke({"url": "https://technews.example/article"})
@@ -142,11 +145,14 @@ def test_navigate_to_url_with_brave_shields_disabled() -> None:
     session.reset()
     session.brave_shields_enabled = False
 
-    with patch("src.tools.browser._validate_url", return_value=None):
-        with patch("requests.get") as mock_get:
+    with patch("src.tools.web.socket.getaddrinfo", return_value=[(0, 0, 0, "", ("93.184.216.34", 0))]):
+        with patch("src.tools.web._public_response") as mock_get:
             mock_resp = MagicMock()
             mock_resp.text = "<html><body>Ad tracking payload</body></html>"
-            mock_resp.raise_for_status.return_value = None
+            mock_resp.status = 200
+            mock_resp.headers = {}
+            mock_resp.stream.return_value = [mock_resp.text.encode()]
+            mock_resp.__enter__.return_value = mock_resp
             mock_get.return_value = mock_resp
 
             res = navigate_to_url.invoke({"url": "https://stats.doubleclick.net/data"})

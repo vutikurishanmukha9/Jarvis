@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from ..execution_context import private_data_file
+
 logger = logging.getLogger(__name__)
 
 SKILLS_DIR = Path("workspace/skills")
@@ -150,6 +152,9 @@ _GLOBAL_SKILL_LEARNER: Optional[SkillLearner] = None
 def get_skill_learner() -> SkillLearner:
     """Return the global SkillLearner singleton."""
     global _GLOBAL_SKILL_LEARNER
+    path = private_data_file(REGISTRY_FILE)
+    if path != REGISTRY_FILE:
+        return SkillLearner(path.parent)
     if _GLOBAL_SKILL_LEARNER is None:
         _GLOBAL_SKILL_LEARNER = SkillLearner()
     return _GLOBAL_SKILL_LEARNER

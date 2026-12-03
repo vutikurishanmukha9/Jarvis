@@ -2,6 +2,7 @@
 Unit tests for Python executor thread safety and execution sandbox.
 """
 
+from src.tool_state import ToolState, tool_state_scope
 from src.tools.pyexec import (
     get_and_clear_figure_buffer,
     python_interpreter,
@@ -31,3 +32,20 @@ ax.plot([1, 2, 3], [4, 5, 6])
     python_interpreter.invoke(code)
     figs = get_and_clear_figure_buffer()
     assert len(figs) >= 1
+
+
+def test_python_worker_timeout_keeps_the_tool_usable(monkeypatch) -> None:
+    monkeypatch.setattr("src.tools.pyexec.EXECUTION_TIMEOUT_SECONDS", 0.5)
+    result = python_interpreter.invoke("while True: pass")
+    assert "Execution Timeout" in result
+
+    monkeypatch.setattr("src.tools.pyexec.EXECUTION_TIMEOUT_SECONDS", 30)
+    assert "[Output]:\n42" in python_interpreter.invoke("print(42)")
+
+
+def test_python_charts_are_scoped_to_the_tool_session() -> None:
+    with tool_state_scope(ToolState()):
+        assert "Chart Generated" in python_interpreter.invoke("plt.plot([1, 2])")
+        with tool_state_scope(ToolState()):
+            assert get_and_clear_figure_buffer() == []
+        assert len(get_and_clear_figure_buffer()) == 1

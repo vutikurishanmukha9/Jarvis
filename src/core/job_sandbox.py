@@ -2,19 +2,24 @@
 Windows Job Object Sandbox & Process Resource Governor for J.A.R.V.I.S.
 Inspired by the Chromium Core Multiprocess Architecture (chromium-main).
 
-Enforces kernel-level hard memory caps (default 256MB), CPU limits,
-and process tree termination (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) on Windows.
-Provides seamless cross-platform fallback on Linux and macOS.
+Applies memory limits and an execution deadline on Windows and POSIX.
+Windows Job Objects also restrict child-process creation.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import time
+from pathlib import Path
 from typing import Any, Optional, Tuple
+
+from ..execution_context import ExecutionStopped, current_execution, remaining_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +36,16 @@ _IS_WINDOWS = sys.platform == "win32"
 if _IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _kernel32.CloseHandle.restype = wintypes.BOOL
 
     class IO_COUNTERS(ctypes.Structure):
         _fields_ = [
@@ -68,7 +83,7 @@ if _IS_WINDOWS:
 
 class WindowsJobSandbox:
     """
-    Manages a Windows Job Object instance to restrict memory, CPU, and child processes.
+    Manages a Windows Job Object instance to restrict memory and child processes.
     Replicates Chromium's renderer process isolation model.
     """
 
@@ -84,8 +99,7 @@ class WindowsJobSandbox:
     def _init_windows_job(self) -> None:
         """Initialize Windows kernel Job Object with extended limit info."""
         try:
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.CreateJobObjectW(None, None)
+            handle = _kernel32.CreateJobObjectW(None, None)
             if not handle:
                 logger.warning("Failed to create Windows Job Object handle.")
                 return
@@ -93,23 +107,24 @@ class WindowsJobSandbox:
             self.job_handle = handle
 
             info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY
+            flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             if self.kill_on_close:
                 flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 
             info.BasicLimitInformation.LimitFlags = flags
+            info.BasicLimitInformation.ActiveProcessLimit = 1
             info.ProcessMemoryLimit = self.memory_limit_bytes
             info.JobMemoryLimit = self.memory_limit_bytes
 
-            success = kernel32.SetInformationJobObject(
+            success = _kernel32.SetInformationJobObject(
                 self.job_handle,
                 JobObjectExtendedLimitInformation,
                 ctypes.byref(info),
                 ctypes.sizeof(info),
             )
             if not success:
-                err = kernel32.GetLastError()
-                logger.warning("SetInformationJobObject failed with error code %d", err)
+                logger.warning("SetInformationJobObject failed with error code %d", ctypes.get_last_error())
+                self.close()
             else:
                 logger.debug(
                     "Windows Job Object configured with %d MB memory limit and KillOnClose=%s.",
@@ -118,6 +133,7 @@ class WindowsJobSandbox:
                 )
         except Exception as e:
             logger.warning("Error configuring Windows Job Object: %s", e)
+            self.close()
 
     def assign_process(self, process: subprocess.Popen) -> bool:
         """Assign a running subprocess to the Job Object."""
@@ -125,20 +141,9 @@ class WindowsJobSandbox:
             return False
 
         try:
-            kernel32 = ctypes.windll.kernel32
-            h_process = int(process._handle) if hasattr(process, "_handle") else None
-            if not h_process:
-                # Open process handle via PID
-                PROCESS_ALL_ACCESS = 0x1F0FFF
-                h_process = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, process.pid)
-
-            if not h_process:
-                logger.warning("Could not obtain process handle for PID %d", process.pid)
-                return False
-
-            res = kernel32.AssignProcessToJobObject(self.job_handle, h_process)
+            res = _kernel32.AssignProcessToJobObject(self.job_handle, int(process._handle))  # type: ignore[attr-defined]
             if not res:
-                err = kernel32.GetLastError()
+                err = ctypes.get_last_error()
                 logger.warning("AssignProcessToJobObject failed for PID %d (error %d)", process.pid, err)
                 return False
 
@@ -152,7 +157,7 @@ class WindowsJobSandbox:
         """Close the job handle, automatically killing child processes if kill_on_close is set."""
         if _IS_WINDOWS and self.job_handle:
             try:
-                ctypes.windll.kernel32.CloseHandle(self.job_handle)
+                _kernel32.CloseHandle(self.job_handle)
             except Exception as e:
                 logger.debug("Error closing Job Object handle: %s", e)
             finally:
@@ -172,50 +177,92 @@ def run_sandboxed_python_code(
     cwd: Optional[str] = None,
 ) -> Tuple[int, str, str]:
     """
-    Executes Python code in an isolated subprocess wrapped by a Windows Job Object memory cap.
+    Execute Python code in a resource-limited subprocess with a reduced environment.
 
     Args:
         code: Python source code string.
         memory_limit_mb: Hard RAM cap in megabytes (default 256MB).
         timeout_seconds: Hard execution deadline in seconds (default 30s).
-        cwd: Optional working directory for confinement (defaults to repo workspace).
+        cwd: Optional working directory (defaults to a temporary directory).
 
     Returns:
         Tuple of (exit_code, stdout, stderr).
     """
-    python_exe = sys.executable
+    bootstrap = "import sys; sys.stdout.reconfigure(encoding='utf-8'); sys.stderr.reconfigure(encoding='utf-8'); "
+    python_executable = sys.executable
+    python_flags = ["-I", "-B"]
+    if _IS_WINDOWS and sys.prefix != sys.base_prefix:
+        # Attach the interpreter itself to the job before letting it read any script.
+        python_executable = sys._base_executable  # type: ignore[attr-defined]
+        python_flags.append("-S")
+        package_paths = list(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
+        bootstrap += f"sys.path.extend({package_paths!r}); "
+    if not _IS_WINDOWS:
+        limit = memory_limit_mb * 1024 * 1024
+        bootstrap += f"import resource; resource.setrlimit(resource.RLIMIT_AS, ({limit}, {limit})); "
+    bootstrap += "exec(compile(sys.stdin.buffer.read(), '<jarvis-worker>', 'exec'))"  # nosec B102
 
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-        tf.write(code)
-        temp_script = tf.name
-
-    sandbox = WindowsJobSandbox(memory_limit_mb=memory_limit_mb, kill_on_close=True)
+    deadline = time.monotonic() + remaining_timeout(timeout_seconds)
     try:
-        proc = subprocess.Popen(
-            [python_exe, temp_script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=cwd,
-        )
-
-        # Attach process to Job Object sandbox immediately
-        sandbox.assign_process(proc)
-
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
-            exit_code = proc.returncode
-            return exit_code, stdout, stderr
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = proc.communicate()
-            return -1, stdout, f"Sandbox Timeout: Execution exceeded {timeout_seconds}s deadline."
+        with tempfile.TemporaryDirectory(prefix="jarvis-python-") as scratch, WindowsJobSandbox(memory_limit_mb) as job:
+            if _IS_WINDOWS and not job.job_handle:
+                return 1, "", "Sandbox Execution Error: Unable to configure the Windows Job Object."
+            env = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
+            env.update(
+                HOME=scratch,
+                USERPROFILE=scratch,
+                TEMP=scratch,
+                TMP=scratch,
+                TMPDIR=scratch,
+                MPLCONFIGDIR=scratch,
+                OPENBLAS_NUM_THREADS="1",
+                OMP_NUM_THREADS="1",
+                MKL_NUM_THREADS="1",
+            )
+            with subprocess.Popen(
+                [python_executable, *python_flags, "-c", bootstrap],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=Path(cwd) if cwd else scratch,
+                env=env,
+                start_new_session=not _IS_WINDOWS,
+            ) as proc:
+                if _IS_WINDOWS and not job.assign_process(proc):
+                    proc.kill()
+                    proc.communicate()
+                    return 1, "", "Sandbox Execution Error: Unable to attach the worker to the Windows Job Object."
+                try:
+                    input_code: str | None = code
+                    while True:
+                        budget = deadline - time.monotonic()
+                        if budget <= 0:
+                            raise subprocess.TimeoutExpired(proc.args, timeout_seconds)
+                        if current_execution().cancelled is not None:
+                            budget = min(budget, 0.25)
+                        try:
+                            stdout, stderr = proc.communicate(input_code, timeout=remaining_timeout(budget))
+                            break
+                        except subprocess.TimeoutExpired:
+                            input_code = None
+                except (subprocess.TimeoutExpired, ExecutionStopped) as exc:
+                    if _IS_WINDOWS:
+                        job.close()
+                        proc.kill()
+                    else:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)  # type: ignore[attr-defined]
+                        except ProcessLookupError:
+                            pass
+                    stdout, _ = proc.communicate()
+                    if isinstance(exc, ExecutionStopped):
+                        raise
+                    return -1, stdout, f"Sandbox Timeout: Execution exceeded {timeout_seconds}s deadline."
+                return proc.returncode, stdout, stderr
+    except ExecutionStopped:
+        raise
     except Exception as e:
         return 1, "", f"Sandbox Execution Error: {e}"
-    finally:
-        sandbox.close()
-        try:
-            if os.path.exists(temp_script):
-                os.remove(temp_script)
-        except Exception:
-            pass

@@ -44,6 +44,7 @@ Rules for Subtask Decomposition:
       "instruction": "Concrete detailed instruction for what the agent should investigate or execute.",
       "tool_hint": "web_search / python / workspace / vision / rag",
       "expected_deliverable": "Description of output (e.g., Raw facts or summary text)",
+      "expected_files": [],
       "depends_on": []
     },
     {
@@ -52,6 +53,7 @@ Rules for Subtask Decomposition:
       "instruction": "Concrete detailed instruction for synthesizing data into a workspace file.",
       "tool_hint": "workspace",
       "expected_deliverable": "File created in workspace (e.g. quantum_brief.md)",
+      "expected_files": ["quantum_brief.md"],
       "depends_on": ["task_1"]
     }
   ]
@@ -59,12 +61,16 @@ Rules for Subtask Decomposition:
 """
 
 
-def topological_sort(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+class InvalidMissionPlan(ValueError):
+    """The planned tasks cannot form a valid dependency graph."""
+
+
+def topological_sort(tasks: List[Dict[str, Any]], *, preserve_order: bool = False) -> List[Dict[str, Any]]:
     """
     Perform a topological sort on tasks using Kahn's algorithm.
     Tasks are ordered so that dependencies are always executed before dependents.
 
-    If cycles are detected, falls back to the original task order.
+    Reject cycles, duplicate task IDs, and missing prerequisites.
 
     Args:
         tasks: List of task dicts, each with "id" and "depends_on" fields.
@@ -76,16 +82,23 @@ def topological_sort(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return tasks
 
     # Build adjacency and in-degree maps
+    if any(not isinstance(task.get("id"), str) or not task["id"].strip() for task in tasks):
+        raise InvalidMissionPlan("Every task must have a valid ID.")
     task_map = {t["id"]: t for t in tasks}
+    if len(task_map) != len(tasks):
+        raise InvalidMissionPlan("Task IDs must be unique.")
     in_degree = {t["id"]: 0 for t in tasks}
     dependents: Dict[str, List[str]] = {t["id"]: [] for t in tasks}  # id -> list of tasks that depend on it
 
     for task in tasks:
         deps = task.get("depends_on", [])
-        for dep_id in deps:
-            if dep_id in task_map:
-                in_degree[task["id"]] += 1
-                dependents[dep_id].append(task["id"])
+        if not isinstance(deps, list) or any(not isinstance(dependency, str) for dependency in deps):
+            raise InvalidMissionPlan(f"Task {task['id']} must list its prerequisite IDs.")
+        for dep_id in dict.fromkeys(deps):
+            if dep_id not in task_map:
+                raise InvalidMissionPlan(f"Task {task['id']} refers to missing prerequisite {dep_id}.")
+            in_degree[task["id"]] += 1
+            dependents[dep_id].append(task["id"])
 
     # Kahn's algorithm
     queue = [tid for tid, deg in in_degree.items() if deg == 0]
@@ -93,7 +106,8 @@ def topological_sort(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     while queue:
         # Sort queue for deterministic ordering (alphabetical by id)
-        queue.sort()
+        if not preserve_order:
+            queue.sort()
         current = queue.pop(0)
         sorted_ids.append(current)
 
@@ -104,11 +118,7 @@ def topological_sort(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     # Cycle detection: if not all tasks are sorted, there's a cycle
     if len(sorted_ids) != len(tasks):
-        logger.warning(
-            f"Cycle detected in task dependencies. "
-            f"Sorted {len(sorted_ids)}/{len(tasks)} tasks. Falling back to original order."
-        )
-        return tasks
+        raise InvalidMissionPlan("Task dependencies contain a cycle.")
 
     return [task_map[tid] for tid in sorted_ids]
 
@@ -118,14 +128,14 @@ class GoalPlanner:
 
     def __init__(
         self,
-        api_provider: str = "OpenRouter",
+        api_provider: Optional[str] = None,
         api_key: str = "",
-        model_name: str = "openai/gpt-4o",
+        model_name: Optional[str] = None,
         base_url: Optional[str] = None,
         temperature: float = 0.1,
     ):
-        cfg = SystemConfig.from_env()
-        self.api_provider = api_provider if api_key else (cfg.api_provider or api_provider)
+        cfg = SystemConfig.from_env(api_provider)
+        self.api_provider = cfg.api_provider
         self.api_key = api_key or cfg.api_key
         self.model_name = model_name or cfg.model_name
         self.base_url = base_url or cfg.base_url or PROVIDERS.get(self.api_provider, {}).get("base_url")
@@ -171,9 +181,11 @@ class GoalPlanner:
                     plan_json = json.loads(raw_text)
 
             # Ensure tasks list is bounded, schema-validated, and initialized
-            raw_tasks = plan_json.get("tasks", [])[:MAX_AUTONOMOUS_SUBTASKS]
+            raw_tasks = plan_json.get("tasks") if isinstance(plan_json, dict) else None
+            if not isinstance(raw_tasks, list) or not all(isinstance(task, dict) for task in raw_tasks):
+                raise InvalidMissionPlan("The mission must contain a list of task objects.")
             validated_tasks = []
-            for idx, t in enumerate(raw_tasks):
+            for idx, t in enumerate(raw_tasks[:MAX_AUTONOMOUS_SUBTASKS]):
                 # Normalize keys for robust schema compatibility
                 task_id = str(t.get("id") or f"task_{idx + 1}")
                 task_title = str(t.get("title") or f"Execute Subtask {idx + 1}")
@@ -181,7 +193,11 @@ class GoalPlanner:
                 tool_hint = str(t.get("tool_hint") or t.get("tool") or "general_assistant")
                 deliverable = str(t.get("expected_deliverable") or t.get("deliverable") or "Deliverable")
                 raw_deps = t.get("depends_on", [])
-                deps = [str(d) for d in raw_deps] if isinstance(raw_deps, list) else []
+                if not isinstance(raw_deps, list) or any(not isinstance(dependency, str) for dependency in raw_deps):
+                    raise InvalidMissionPlan(f"Task {task_id} must list its prerequisite IDs.")
+                files = t.get("expected_files", [])
+                if not isinstance(files, list) or any(not isinstance(filename, str) for filename in files):
+                    raise InvalidMissionPlan(f"Task {task_id} must list expected file names.")
 
                 subtask_entry = {
                     "id": task_id,
@@ -189,7 +205,8 @@ class GoalPlanner:
                     "instruction": task_instruction,
                     "tool_hint": tool_hint,
                     "expected_deliverable": deliverable,
-                    "depends_on": deps,
+                    "expected_files": files,
+                    "depends_on": raw_deps,
                     "status": "pending",
                     "result": "",
                     "attempts": 0,
@@ -197,11 +214,15 @@ class GoalPlanner:
                 validated_tasks.append(subtask_entry)
 
             # Apply topological sort for dependency-aware execution order
+            if not validated_tasks:
+                raise InvalidMissionPlan("The mission contains no tasks.")
             tasks = topological_sort(validated_tasks)
             plan_json["tasks"] = tasks
             plan_json["status"] = "planned"
             return plan_json
 
+        except InvalidMissionPlan:
+            raise
         except Exception as e:
             logger.error(f"Goal planning error: {str(e)}", exc_info=True)
             # Fallback single/dual-step plan

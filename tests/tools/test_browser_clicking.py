@@ -3,6 +3,7 @@ Unit tests validating Browser Capability 2: Clicking.
 Tests clicking CSS selectors, text anchors, and automatic link redirection.
 """
 
+import socket
 from unittest.mock import MagicMock, patch
 
 from src.tools.browser import (
@@ -48,10 +49,17 @@ def test_click_link_triggers_navigation() -> None:
     session.current_url = "https://example.com/home"
     session.page_content = "<html><body><a href='/careers' class='nav-link'>Careers</a></body></html>"
 
-    with patch("requests.get") as mock_get:
+    address = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+    with (
+        patch("src.tools.web.socket.getaddrinfo", return_value=address),
+        patch("src.tools.web._public_response") as mock_get,
+    ):
         mock_resp = MagicMock()
         mock_resp.text = "<html><head><title>Careers Portal</title></head><body>Open Positions</body></html>"
-        mock_resp.raise_for_status.return_value = None
+        mock_resp.status = 200
+        mock_resp.headers = {}
+        mock_resp.stream.return_value = [mock_resp.text.encode()]
+        mock_resp.__enter__.return_value = mock_resp
         mock_get.return_value = mock_resp
 
         res = browser_click_element.invoke({"selector_or_text": ".nav-link"})

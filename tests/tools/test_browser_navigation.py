@@ -3,8 +3,10 @@ Unit tests validating Browser Capability 1: Web Navigation.
 Tests URL navigation, SSRF policy enforcement, history management, and tab switching.
 """
 
+import socket
 from unittest.mock import MagicMock, patch
 
+from src.tool_state import ToolState, tool_state_scope
 from src.tools.browser import (
     browser_go_back,
     browser_switch_tab,
@@ -38,10 +40,17 @@ def test_navigate_to_url_success_updates_session() -> None:
         "<html><head><title>Acme Portal</title></head><body><a href='/jobs'>Jobs</a><input name='q' /></body></html>"
     )
 
-    with patch("requests.get") as mock_get:
+    address = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+    with (
+        patch("src.tools.web.socket.getaddrinfo", return_value=address),
+        patch("src.tools.web._public_response") as mock_get,
+    ):
         mock_resp = MagicMock()
         mock_resp.text = html_content
-        mock_resp.raise_for_status.return_value = None
+        mock_resp.status = 200
+        mock_resp.headers = {}
+        mock_resp.stream.return_value = [mock_resp.text.encode()]
+        mock_resp.__enter__.return_value = mock_resp
         mock_get.return_value = mock_resp
 
         res = navigate_to_url.invoke({"url": "https://acme.org/home"})
@@ -57,6 +66,16 @@ def test_browser_go_back_empty_history() -> None:
     session.reset()
     res = browser_go_back.invoke({})
     assert "Cannot navigate back" in res
+
+
+def test_browser_history_is_scoped_to_the_tool_session():
+    first = ToolState()
+    with tool_state_scope(first):
+        get_browser_session().current_url = "https://example.com"
+    with tool_state_scope(ToolState()):
+        assert get_browser_session().current_url == "about:blank"
+    with tool_state_scope(first):
+        assert get_browser_session().current_url == "https://example.com"
 
 
 def test_browser_switch_tab_lifecycle() -> None:

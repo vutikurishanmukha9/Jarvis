@@ -6,20 +6,21 @@ import io
 
 from PIL import Image
 
-from src.modules.vision import _ACTIVE_IMAGES, clear_active_images, get_vision_tools, register_uploaded_image
+from src.modules.vision import clear_active_images, get_vision_tools, register_uploaded_image
+from src.tool_state import ToolState, get_tool_state, tool_state_scope
 from tests.conftest import MockUploadedFile
 
 
 def test_vision_image_registration_jpg(sample_image_file):
-    """Verify registering a JPEG image populates _ACTIVE_IMAGES and returns dimensions."""
+    """Verify registering a JPEG image updates active images and returns dimensions."""
     clear_active_images()
-    assert len(_ACTIVE_IMAGES) == 0
+    assert not get_tool_state().active_images
 
     res = register_uploaded_image(sample_image_file)
     assert res["status"] == "success"
     assert res["filename"] == "test_frame.jpg"
     assert res["dimensions"] == (320, 240)
-    assert "test_frame.jpg" in _ACTIVE_IMAGES
+    assert "test_frame.jpg" in get_tool_state().active_images
 
 
 def test_vision_image_registration_png():
@@ -32,14 +33,25 @@ def test_vision_image_registration_png():
     res = register_uploaded_image(png_file)
     assert res["status"] == "success"
     assert res["dimensions"] == (200, 150)
-    assert "overlay.png" in _ACTIVE_IMAGES
+    assert "overlay.png" in get_tool_state().active_images
 
 
 def test_vision_clear_active_images():
     """Verify clear_active_images empties the image cache."""
-    assert len(_ACTIVE_IMAGES) > 0
+    assert get_tool_state().active_images
     clear_active_images()
-    assert len(_ACTIVE_IMAGES) == 0
+    assert not get_tool_state().active_images
+
+
+def test_uploaded_images_are_scoped_to_the_tool_session(sample_image_file):
+    first = ToolState()
+    second = ToolState()
+    register_uploaded_image(sample_image_file, first)
+    with tool_state_scope(second):
+        assert not get_tool_state().active_images
+        clear_active_images()
+    with tool_state_scope(first):
+        assert sample_image_file.name in get_tool_state().active_images
 
 
 def test_vision_tools_suite_registration():

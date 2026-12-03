@@ -22,8 +22,10 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 from langchain_core.tools import BaseTool, tool
 
+from ..execution_context import ExecutionStopped
+from ..tool_state import get_tool_state
 from .cleaner import sanitize_scraped_content
-from .web import _validate_url
+from .web import fetch_public_page
 
 logger = logging.getLogger(__name__)
 
@@ -187,13 +189,12 @@ class BrowserSessionState:
         self.shields_blocked_count = 0
 
 
-# Global active browser state
-_ACTIVE_BROWSER_SESSION = BrowserSessionState()
-
-
 def get_browser_session() -> BrowserSessionState:
-    """Retrieve active singleton browser session."""
-    return _ACTIVE_BROWSER_SESSION
+    """Retrieve the browser state for the current tool session."""
+    state = get_tool_state()
+    if state.browser is None:
+        state.browser = BrowserSessionState()
+    return state.browser
 
 
 # ==========================================
@@ -224,18 +225,8 @@ def navigate_to_url(url: str) -> str:
             f"Shields prevented tracking payload from executing."
         )
 
-    # Validate SSRF
-    err = _validate_url(clean_url)
-    if err:
-        return f"Navigation Blocked (Security Policy): {err}"
-
     try:
-        import requests
-
-        resp = requests.get(clean_url, timeout=15, headers={"User-Agent": "Jarvis-Browser-Agent/1.0"})
-        resp.raise_for_status()
-
-        page_html = resp.text
+        page_html, clean_url = fetch_public_page(clean_url, {"User-Agent": "Jarvis-Browser-Agent/1.0"})
         shields_note = ""
         if session.brave_shields_enabled:
             page_html = strip_ad_elements_from_dom(page_html)
@@ -248,6 +239,7 @@ def navigate_to_url(url: str) -> str:
         session.current_url = clean_url
         session.page_title = title
         session.page_content = page_html
+        session.form_data.clear()
         session.active_tabs[session.current_tab_id] = clean_url
         session.scroll_position = 0
 
@@ -260,6 +252,10 @@ def navigate_to_url(url: str) -> str:
             f"Page Title: {title}\n"
             f"Interactive Elements: {len(links)} links, {len(inputs)} form controls found.{shields_note}"
         )
+    except ExecutionStopped:
+        raise
+    except ValueError as exc:
+        return f"Navigation Blocked (Security Policy): {exc}"
     except Exception as e:
         logger.error(f"Failed to navigate to {clean_url}: {e}")
         return f"Error navigating to '{clean_url}': {e}"
@@ -288,6 +284,8 @@ def browser_switch_tab(tab_id: str, new_url: Optional[str] = None) -> str:
         new_url: Optional URL to open in the target tab.
     """
     session = get_browser_session()
+    if tab_id != session.current_tab_id:
+        session.form_data.clear()
     session.current_tab_id = tab_id
     if tab_id not in session.active_tabs:
         session.active_tabs[tab_id] = new_url or "about:blank"
@@ -367,26 +365,40 @@ def browser_fill_form(field_name: str, value: str) -> str:
         # Match by placeholder
         input_elem = soup.find(["input", "textarea"], attrs={"placeholder": re.compile(re.escape(field_name), re.I)})
 
+    if not input_elem:
+        label = soup.find("label", string=lambda text: text is not None and text.strip() == field_name)
+        if label:
+            control_id = label.get("for")
+            input_elem = (
+                soup.find(["input", "textarea", "select"], id=control_id)
+                if control_id
+                else label.find(["input", "textarea", "select"])
+            )
+    if not input_elem:
+        return f"Error: Form field '{field_name}' was not found on the active page."
+
     session.form_data[field_name] = value
-    elem_type = input_elem.get("type", input_elem.name) if input_elem else "input"
+    elem_type = input_elem.get("type", input_elem.name)
+    if elem_type == "password":
+        return f"Set form field '{field_name}' (password) for preview."
     return f"Set form field '{field_name}' ({elem_type}) = '{value}'."
 
 
 @tool
 def browser_submit_form(form_id_or_action: Optional[str] = None) -> str:
     """
-    Submit the active form with all accumulated filled fields.
+    Preview locally prepared form fields for manual submission.
 
     Args:
         form_id_or_action: Optional ID or action URL of the form to submit.
     """
     session = get_browser_session()
     if not session.form_data:
-        return "Warning: Form submitted with empty form data buffer."
+        return "Form preview unavailable: no fields have been prepared."
 
-    data_summary = ", ".join([f"{k}: {v}" for k, v in session.form_data.items()])
-    session.form_data.clear()
-    return f"Form submitted successfully on {session.current_url} with payload: [{data_summary}]."
+    fields = ", ".join(session.form_data)
+    label = f" ({form_id_or_action})" if form_id_or_action else ""
+    return f"Local form preview{label} on {session.current_url}. Prepared fields: {fields}."
 
 
 # ==========================================

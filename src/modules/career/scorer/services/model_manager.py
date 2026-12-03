@@ -13,8 +13,6 @@ import faiss
 import joblib
 import numpy as np
 import pandas as pd
-import torch
-from sentence_transformers import SentenceTransformer
 
 from src.modules.career.scorer.config import (
     EMBEDDING_CACHE_FILE,
@@ -89,6 +87,8 @@ class ModelManager:
             return
 
         try:
+            from sentence_transformers import SentenceTransformer
+
             logger.info("Loading models...")
 
             # Load classifier
@@ -140,6 +140,8 @@ class ModelManager:
 
     def _precompute_job_embeddings(self):
         """Precompute embeddings for job descriptions with validation"""
+        import torch
+
         try:
             # Try to load cached embeddings safely using PyTorch weights_only=True
             if os.path.exists(EMBEDDING_CACHE_FILE):
@@ -180,6 +182,8 @@ class ModelManager:
 
     def _build_faiss_index(self):
         """Build and populate a FAISS IndexFlatIP index with L2-normalized vectors."""
+        import torch
+
         try:
             if self.job_embeddings is None:
                 return
@@ -207,6 +211,8 @@ class ModelManager:
         Returns:
             List of (job_title, similarity_score, dataset_row_index)
         """
+        import torch
+
         if self.faiss_index is None:
             self._build_faiss_index()
 

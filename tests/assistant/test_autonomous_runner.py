@@ -108,7 +108,7 @@ def test_autonomous_runner_mission_summary_format():
         ]
     }
     summary = runner._generate_mission_summary("Build Pipeline", plan)
-    assert "# Autonomous Mission Complete" in summary
+    assert "# Autonomous Mission Briefing" in summary
     assert "**Assigned Goal**: Build Pipeline" in summary
     assert "Extracted 50 items." in summary
     assert "Model saved." in summary

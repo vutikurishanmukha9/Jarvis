@@ -4,9 +4,10 @@ Unit tests for Goal Planner DAG decomposition and topological sorting.
 
 from unittest.mock import MagicMock
 
+import pytest
 from langchain_core.messages import AIMessage
 
-from src.assistant.goal_planner import GoalPlanner, topological_sort
+from src.assistant.goal_planner import GoalPlanner, InvalidMissionPlan, topological_sort
 
 
 def test_topological_sort_linear_dependencies() -> None:
@@ -22,15 +23,14 @@ def test_topological_sort_linear_dependencies() -> None:
     assert ordered_ids == ["task_1", "task_2", "task_3"]
 
 
-def test_topological_sort_handles_cycles() -> None:
-    """Test fallback when cyclical dependency is detected (task_1 <-> task_2)."""
+def test_topological_sort_rejects_cycles() -> None:
     tasks = [
         {"id": "task_1", "title": "Task A", "depends_on": ["task_2"]},
         {"id": "task_2", "title": "Task B", "depends_on": ["task_1"]},
     ]
 
-    ordered = topological_sort(tasks)
-    assert len(ordered) == 2
+    with pytest.raises(InvalidMissionPlan, match="cycle"):
+        topological_sort(tasks)
 
 
 def test_decompose_plan_from_json() -> None:

@@ -161,6 +161,33 @@ def test_telegram_gateway_configuration():
     assert not gw.is_active()
 
 
+def test_telegram_gateway_rejects_unconfigured_and_unapproved_chats(monkeypatch):
+    from unittest.mock import Mock
+
+    token = "fixture-bot-token"
+    client = Mock()
+    orchestrator = Mock()
+    orchestrator.run.return_value = {"output": "Local test reply"}
+
+    def update(chat_id, sender_id, chat_type="private"):
+        return {"message": {"chat": {"id": chat_id, "type": chat_type}, "from": {"id": sender_id}, "text": "Hello"}}
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "123, invalid")
+    unconfigured = TelegramGateway(bot_token=token, orchestrator=orchestrator)
+    assert not unconfigured.start()
+    unconfigured._handle_update(client, update(123, 123))
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "123, 456")
+    configured = TelegramGateway(bot_token=token, orchestrator=orchestrator)
+    configured._handle_update(client, update(789, 789))
+    configured._handle_update(client, update(-100, 123, "group"))
+    configured._handle_update(client, update(123, 789))
+    orchestrator.run.assert_not_called()
+
+    configured._handle_update(client, update(123, 123))
+    orchestrator.run.assert_called_once_with(user_input="Hello", chat_history=[])
+
+
 def test_telegram_gateway_singleton():
     """Verify global gateway singleton accessor."""
     dummy_token = "987654321:XYZabc123"

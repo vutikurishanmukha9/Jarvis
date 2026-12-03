@@ -2,6 +2,9 @@
 Tests for Autonomous Mission Governor: timeouts, retry budgets, and graceful degradation.
 """
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 from src.assistant.autonomous_runner import AutonomousRunner
 
 
@@ -76,3 +79,25 @@ def test_autonomous_governor_normal_completion():
     assert result["plan"]["tasks"][1]["status"] == "completed"
     assert "t1" in runner._artifact_store
     assert "t2" in runner._artifact_store
+
+
+def test_failed_prerequisite_skips_dependent_but_runs_independent_task(monkeypatch):
+    monkeypatch.setattr("src.assistant.autonomous_runner.time.sleep", lambda _: None)
+    run = Mock(side_effect=[RuntimeError("fixture error")] * 3 + [{"output": "Independent result"}])
+    runner = AutonomousRunner(orchestrator=SimpleNamespace(run=run))
+    monkeypatch.setattr(runner, "_verify_output", lambda *_: {"passed": True})
+    plan = {
+        "tasks": [
+            {"id": "initial", "title": "Fetch input"},
+            {"id": "dependent", "title": "Use input", "depends_on": ["initial"]},
+            {"id": "independent", "title": "Finish independent work"},
+        ]
+    }
+
+    result = runner.execute_plan(plan, "Fixture mission")
+
+    assert result["plan"]["status"] == "partially_completed"
+    assert [task["status"] for task in plan["tasks"]] == ["failed", "skipped_due_to_dependency", "completed"]
+    assert plan["tasks"][1]["attempts"] == 0
+    assert "Independent result" in result["final_summary"]
+    assert run.call_count == 4

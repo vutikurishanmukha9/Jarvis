@@ -45,6 +45,14 @@ def test_run_sandboxed_python_code_basic() -> None:
     assert stderr == ""
 
 
+def test_worker_does_not_inherit_application_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    code = "import os\nprint('present' if 'OPENAI_API_KEY' in os.environ else 'absent')"
+    exit_code, stdout, stderr = run_sandboxed_python_code(code)
+
+    assert (exit_code, stdout.strip(), stderr) == (0, "absent", "")
+
+
 def test_run_sandboxed_python_code_timeout() -> None:
     """Test that a long-running runaway process is terminated by the sandbox deadline."""
     code = "import time\ntime.sleep(5.0)\nprint('done')"

@@ -3,9 +3,12 @@ Workspace Management and Artifact Generation Tools for Auto-JARVIS.
 Enables autonomous file operations (read, write, edit, list) and artifact creation (.xlsx, .docx, .md, .csv).
 """
 
+import io
 import json
 import logging
 import re
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import List
 
@@ -13,6 +16,7 @@ import pandas as pd
 from langchain_core.tools import BaseTool, tool
 
 from ..config import WORKSPACE_DIR
+from ..execution_context import active_workspace, current_execution, remaining_timeout
 from .profile_manager import ProfileManager
 
 logger = logging.getLogger(__name__)
@@ -20,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 def _resolve_workspace_path(path_str: str) -> Path:
     """Resolve a relative path, strictly rejecting every attempt to leave ``WORKSPACE_DIR``."""
+    remaining_timeout(60)
     if not isinstance(path_str, str) or not path_str.strip():
         raise ValueError("A non-empty workspace-relative path is required.")
 
@@ -49,7 +54,7 @@ def _resolve_workspace_path(path_str: str) -> Path:
         logger.warning(f"Path traversal security block: Absolute path attempted '{clean_path}'")
         raise ValueError("Absolute paths are not allowed in the workspace.")
 
-    workspace_resolved = WORKSPACE_DIR.resolve()
+    workspace_resolved = active_workspace(WORKSPACE_DIR).resolve()
     target = (workspace_resolved / candidate).resolve()
     try:
         target.relative_to(workspace_resolved)
@@ -57,6 +62,25 @@ def _resolve_workspace_path(path_str: str) -> Path:
         logger.warning(f"Path traversal security block: Path '{clean_path}' resolves outside workspace boundary.")
         raise ValueError("Path must remain inside the workspace.") from exc
     return target
+
+
+def save_workspace_artifact(target: Path, write: Callable[[Path], object]) -> None:
+    """Write a file atomically and associate it with its active mission step."""
+    remaining_timeout(60)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    record = current_execution().artifact
+    if record is not None:
+        record(target, "writing")
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        write(temporary)
+        remaining_timeout(60)
+        temporary.replace(target)
+        if record is not None:
+            record(target, "ready")
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @tool
@@ -68,9 +92,7 @@ def write_workspace_file(filename: str, content: str) -> str:
     """
     try:
         target = _resolve_workspace_path(filename)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(content)
+        save_workspace_artifact(target, lambda temporary: temporary.write_text(content, encoding="utf-8"))
         size_bytes = len(content.encode("utf-8"))
         logger.info(f"Wrote workspace file: {target.name} ({size_bytes} bytes)")
         return f"Successfully created workspace file: '{target.name}' ({size_bytes} bytes) at {target}"
@@ -103,7 +125,8 @@ def list_workspace_files(subdirectory: str = "") -> str:
     Use this tool to check existing deliverables, dataset files, or documents created for the user.
     """
     try:
-        target_dir = _resolve_workspace_path(subdirectory) if subdirectory else WORKSPACE_DIR
+        root = active_workspace(WORKSPACE_DIR).resolve()
+        target_dir = _resolve_workspace_path(subdirectory) if subdirectory else root
         if not target_dir.exists():
             return "Workspace directory is currently empty."
 
@@ -113,7 +136,7 @@ def list_workspace_files(subdirectory: str = "") -> str:
 
         file_list = []
         for p in sorted(files):
-            rel_path = p.relative_to(WORKSPACE_DIR)
+            rel_path = p.relative_to(root)
             if p.is_file():
                 size_kb = round(p.stat().st_size / 1024, 2)
                 file_list.append(f"- [FILE] {rel_path} ({size_kb} KB)")
@@ -136,16 +159,42 @@ def generate_excel_spreadsheet(filename: str, json_table_data: str, sheet_name: 
         if not filename.endswith(".xlsx"):
             filename += ".xlsx"
         target = _resolve_workspace_path(filename)
-        target.parent.mkdir(parents=True, exist_ok=True)
-
         records = json.loads(json_table_data)
         df = pd.DataFrame(records)
-        df.to_excel(target, index=False, sheet_name=sheet_name)
+        save_workspace_artifact(target, lambda temporary: df.to_excel(temporary, index=False, sheet_name=sheet_name))
 
         return f"Successfully generated Excel spreadsheet: '{target.name}' with {len(df)} rows and {len(df.columns)} columns."
     except Exception as e:
         logger.error(f"Excel generation failed: {str(e)}")
         return f"Error generating Excel file: {str(e)}"
+
+
+def render_word_document(title: str, markdown_content: str) -> bytes:
+    """Render the workspace report format into a downloadable Word document."""
+    from docx import Document
+
+    document = Document()
+    document.add_heading(title, level=0)
+    for raw_line in markdown_content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("### "):
+            document.add_heading(line[4:], level=2)
+        elif line.startswith("## "):
+            document.add_heading(line[3:], level=1)
+        elif line.startswith("# "):
+            document.add_heading(line[2:], level=1)
+        elif line.startswith(("- ", "* ")):
+            document.add_paragraph(line[2:], style="List Bullet")
+        elif re.match(r"^\d+[.\)]\s+", line):
+            document.add_paragraph(re.sub(r"^\d+[.\)]\s+", "", line), style="List Number")
+        else:
+            document.add_paragraph(line)
+
+    output = io.BytesIO()
+    document.save(output)
+    return output.getvalue()
 
 
 @tool
@@ -158,43 +207,17 @@ def generate_word_document(filename: str, title: str, markdown_content: str) -> 
         if not filename.endswith(".docx"):
             filename += ".docx"
         target = _resolve_workspace_path(filename)
-        target.parent.mkdir(parents=True, exist_ok=True)
-
         try:
-            from docx import Document
-
-            doc = Document()
-
-            # Title
-            doc.add_heading(title, level=0)
-
-            # Parse Markdown paragraphs and headings
-            lines = markdown_content.split("\n")
-            for line in lines:
-                s_line = line.strip()
-                if not s_line:
-                    continue
-                if s_line.startswith("### "):
-                    doc.add_heading(s_line[4:], level=2)
-                elif s_line.startswith("## "):
-                    doc.add_heading(s_line[3:], level=1)
-                elif s_line.startswith("# "):
-                    doc.add_heading(s_line[2:], level=1)
-                elif s_line.startswith("- ") or s_line.startswith("* "):
-                    doc.add_paragraph(s_line[2:], style="List Bullet")
-                elif re.match(r"^\d+[\.\)]\s+", s_line):
-                    content_part = re.sub(r"^\d+[\.\)]\s+", "", s_line)
-                    doc.add_paragraph(content_part, style="List Number")
-                else:
-                    doc.add_paragraph(s_line)
-
-            doc.save(str(target))
+            data = render_word_document(title, markdown_content)
+            save_workspace_artifact(target, lambda temporary: temporary.write_bytes(data))
             return f"Successfully generated Word Document: '{target.name}' at {target}"
         except ImportError:
             # Fallback to saving markdown if docx library is not available
             fallback_target = target.with_suffix(".md")
-            with open(fallback_target, "w", encoding="utf-8") as f:
-                f.write(f"# {title}\n\n{markdown_content}")
+            save_workspace_artifact(
+                fallback_target,
+                lambda temporary: temporary.write_text(f"# {title}\n\n{markdown_content}", encoding="utf-8"),
+            )
             return f"Saved document as Markdown '{fallback_target.name}' (python-docx not installed)."
     except Exception as e:
         logger.error(f"Word document generation failed: {str(e)}")
@@ -207,6 +230,10 @@ def save_personal_memory(fact: str, category: str = "preference") -> str:
     Saves a persistent long-term memory fact about the user, their projects, or preferences.
     Use this tool whenever the user tells you to remember something for future tasks.
     """
+    remaining_timeout(60)
+    effect = current_execution().effect
+    if effect is not None:
+        effect()
     success = ProfileManager.add_memory(fact, category)
     if success:
         return f"Logged into persistent memory: '{fact}' [Category: {category}]"

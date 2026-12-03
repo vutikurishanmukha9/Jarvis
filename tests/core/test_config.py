@@ -15,6 +15,7 @@ from src.config import (
     SUPPORTED_DOC_EXTENSIONS,
     SUPPORTED_IMAGE_EXTENSIONS,
     WORKSPACE_DIR,
+    SystemConfig,
 )
 
 
@@ -70,3 +71,16 @@ def test_system_directories_and_extensions():
     assert "png" in SUPPORTED_ALL_EXTENSIONS
     assert DEFAULT_ASSISTANT_NAME == "Jarvis"
     assert DEFAULT_USER_NAME == "Boss"
+
+
+def test_provider_selects_its_own_key_and_default_model(monkeypatch):
+    monkeypatch.setenv("JARVIS_PROVIDER", "OpenAI")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router-fixture")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-fixture")
+    monkeypatch.delenv("JARVIS_MODEL", raising=False)
+    assert SystemConfig.from_env().api_key == "openai-fixture"
+    assert SystemConfig.from_env().model_name == "gpt-4o"
+
+    selected = SystemConfig.from_env("OpenRouter")
+    assert selected.api_key == "router-fixture"
+    assert selected.model_name == "openai/gpt-4o"

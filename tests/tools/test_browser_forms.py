@@ -43,18 +43,17 @@ def test_fill_form_by_placeholder() -> None:
     assert session.form_data["Enter your work email"] == "lead@company.ai"
 
 
-def test_submit_form_with_payload() -> None:
-    """Test submitting the active form with buffered fields."""
+def test_preview_form_with_buffered_fields() -> None:
     session = get_browser_session()
     session.reset()
     session.current_url = "https://example.com/signup"
     session.form_data = {"username": "tony_stark", "email": "tony@stark.com"}
 
     res = browser_submit_form.invoke({})
-    assert "Form submitted successfully" in res
-    assert "username: tony_stark" in res
-    assert "email: tony@stark.com" in res
-    assert len(session.form_data) == 0  # Buffer cleared
+    assert "Local form preview" in res
+    assert "username, email" in res
+    assert "tony@stark.com" not in res
+    assert session.form_data == {"username": "tony_stark", "email": "tony@stark.com"}
 
 
 def test_submit_form_empty_warning() -> None:
@@ -65,4 +64,13 @@ def test_submit_form_empty_warning() -> None:
     session.form_data.clear()
 
     res = browser_submit_form.invoke({})
-    assert "Warning: Form submitted with empty form data" in res
+    assert "no fields have been prepared" in res
+
+
+def test_unknown_form_field_is_not_added() -> None:
+    session = get_browser_session()
+    session.reset()
+    session.page_content = "<form><input name='email' /></form>"
+    result = browser_fill_form.invoke({"field_name": "missing", "value": "value"})
+    assert "Error" in result
+    assert not session.form_data

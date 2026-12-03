@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..execution_context import private_data_file
+
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path("logs/jarvis_memory.db")
@@ -237,11 +239,18 @@ class SQLiteMemoryStore:
 
 _GLOBAL_SQLITE_STORE: Optional[SQLiteMemoryStore] = None
 _STORE_LOCK = threading.Lock()
+_OWNER_STORES: dict[Path, SQLiteMemoryStore] = {}
 
 
 def get_sqlite_memory() -> SQLiteMemoryStore:
     """Return the global SQLiteMemoryStore singleton."""
     global _GLOBAL_SQLITE_STORE
+    path = private_data_file(DB_PATH)
+    if path != DB_PATH:
+        with _STORE_LOCK:
+            if path not in _OWNER_STORES:
+                _OWNER_STORES[path] = SQLiteMemoryStore(path)
+            return _OWNER_STORES[path]
     if _GLOBAL_SQLITE_STORE is None:
         with _STORE_LOCK:
             if _GLOBAL_SQLITE_STORE is None:

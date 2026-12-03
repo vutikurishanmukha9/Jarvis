@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -87,6 +88,45 @@ def cli(ctx: click.Context, persona: str, model: Optional[str], no_guardrails: b
         ctx.invoke(chat, persona=persona, model=model, no_guardrails=no_guardrails)
 
 
+@cli.command("doctor")
+def doctor_cmd():
+    """Check the installed runtime without calling a model or printing credentials."""
+    from importlib.util import find_spec
+    from shutil import which
+
+    from src.config import SystemConfig
+
+    config = SystemConfig.from_env()
+    click.echo(f"Python {sys.version.split()[0]} ({sys.platform})")
+    click.echo(f"Provider {config.api_provider}, model {config.model_name}")
+    click.echo(f"Provider credentials {'configured' if config.api_key else 'missing'}")
+    runtime_ok = True
+    try:
+        from src.core.orchestrator import JarvisOrchestrator
+
+        engine = JarvisOrchestrator(api_key=config.api_key or "doctor-offline-placeholder")
+        click.echo(f"Agent runtime {type(engine.agent_graph).__name__}")
+    except Exception as exc:
+        click.echo(f"Agent runtime failed ({type(exc).__name__})")
+        runtime_ok = False
+    try:
+        from src.tools.pyexec import python_interpreter
+
+        worker = python_interpreter.invoke({"code": "print(6 * 7)"})
+        worker_ok = str(worker).strip() in {"42", "[Output]:\n42"}
+        click.echo(f"Python worker {'passed' if worker_ok else 'failed'}")
+    except Exception as exc:
+        click.echo(f"Python worker failed ({type(exc).__name__})")
+        worker_ok = False
+    click.echo(f"Local voice {'installed' if find_spec('faster_whisper') else 'unavailable'}")
+    click.echo(f"Local OCR {'installed' if which('tesseract') and find_spec('pytesseract') else 'unavailable'}")
+    click.echo(
+        f"Local embeddings {'installed' if find_spec('sentence_transformers') else 'optional model package missing'}"
+    )
+    if not runtime_ok or not worker_ok:
+        raise click.ClickException("One or more runtime checks failed.")
+
+
 # ----------------------------------------------------------------------
 # Command: Interactive Chat
 # ----------------------------------------------------------------------
@@ -99,11 +139,9 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
     from langchain_core.messages import AIMessage, HumanMessage
 
     from src.assistant.profile_manager import ProfileManager
-    from src.assistant.workspace_tools import WORKSPACE_DIR
-    from src.config import PERSONAS
+    from src.assistant.workspace_tools import read_workspace_file
     from src.core.orchestrator import JarvisOrchestrator
 
-    system_instructions = PERSONAS.get(persona, PERSONAS.get("Executive Assistant", ""))
     model_name: str = model or os.getenv("JARVIS_MODEL") or "openai/gpt-4o"
 
     print_banner(persona=persona, model=model_name)
@@ -112,7 +150,7 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
         try:
             orchestrator = JarvisOrchestrator(
                 model_name=model_name,
-                system_instructions=system_instructions,
+                persona=persona,
                 enable_guardrails=not no_guardrails,
             )
         except Exception as e:
@@ -162,18 +200,14 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
                     if not arg:
                         console.print("[red]Usage: /read <filename>[/red]")
                     else:
-                        target = WORKSPACE_DIR / arg
-                        if target.exists() and target.is_file():
-                            console.print(Panel(target.read_text(encoding="utf-8", errors="replace"), title=arg))
-                        else:
-                            console.print(f"[red]File '{arg}' not found in workspace.[/red]")
+                        console.print(read_workspace_file.invoke({"filename": arg}), markup=False)
                     continue
 
                 elif cmd == "/profile":
-                    prof = profile_mgr.get_profile()
-                    mems = profile_mgr.get_memories()
-                    console.print(f"[bold cyan]User Moniker:[/bold cyan] {prof.get('moniker', 'Sir')}")
-                    console.print(f"[bold cyan]User Role:[/bold cyan] {prof.get('role', 'Executive')}")
+                    prof = profile_mgr.load_profile()
+                    mems = profile_mgr.load_memories()
+                    console.print(f"[bold cyan]User Moniker:[/bold cyan] {prof.get('user_name', 'Sir')}")
+                    console.print(f"[bold cyan]User Role:[/bold cyan] {prof.get('role_description', 'Executive')}")
                     console.print(f"[bold cyan]Active Memories Count:[/bold cyan] {len(mems)}")
                     for m in mems[:5]:
                         console.print(f"  • {m.get('content', '')} [dim](conf: {m.get('confidence', 1.0)})[/dim]")
@@ -352,12 +386,14 @@ def _execute_autonomous_goal_cli(
     auto_confirm: bool = False,
 ):
     """Deconstruct and execute an autonomous goal with Rich progress telemetry."""
-    from src.assistant.autonomous_runner import AutonomousRunner
-    from src.assistant.goal_planner import GoalPlanner
+    from src.assistant.goal_planner import GoalPlanner, InvalidMissionPlan
+    from src.assistant.mission_store import MissionStore
 
-    planner = GoalPlanner()
     with console.status("[bold cyan]Deconstructing mission into dependency DAG...[/bold cyan]", spinner="dots"):
-        plan = planner.plan_goal(goal_str, context=context)
+        try:
+            plan = GoalPlanner().plan_goal(goal_str, context=context)
+        except InvalidMissionPlan as exc:
+            raise click.ClickException(str(exc)) from exc
 
     tasks = plan.get("tasks", [])
     if not tasks:
@@ -392,8 +428,58 @@ def _execute_autonomous_goal_cli(
             console.print("[red]Execution aborted by user.[/red]\n")
             return
 
-    # Execute
-    console.print("[bold green]Executing Autonomous Subtasks...[/bold green]")
+    store = MissionStore()
+    mission_id = store.create(goal_str, plan)
+    _run_saved_mission_cli(store, mission_id, orchestrator)
+
+
+@cli.command("missions")
+def missions_cmd():
+    """List incomplete missions saved on this computer."""
+    from src.assistant.mission_store import MissionStore
+
+    missions = MissionStore().list_incomplete()
+    if not missions:
+        console.print("No incomplete local missions.")
+    for mission in missions:
+        console.print(f"{mission.id}  {mission.plan.get('status', 'planned')}  {mission.goal}", markup=False)
+
+
+@cli.command("resume")
+@click.argument("mission_id")
+@click.option("--retry-interrupted", is_flag=True, help="Retry a task that may have performed work before stopping.")
+def resume_cmd(mission_id: str, retry_interrupted: bool):
+    """Resume a saved mission from its last completed task."""
+    from src.assistant.mission_store import MissionError, MissionStore
+    from src.core.orchestrator import JarvisOrchestrator
+
+    store = MissionStore()
+    try:
+        store.get(mission_id)
+    except MissionError as exc:
+        raise click.ClickException(str(exc)) from exc
+    _run_saved_mission_cli(store, mission_id, JarvisOrchestrator(), retry_interrupted=retry_interrupted)
+
+
+@cli.command("cancel")
+@click.argument("mission_id")
+def cancel_cmd(mission_id: str):
+    """Request cancellation from a separate terminal."""
+    from src.assistant.mission_store import MissionError, MissionStore
+
+    try:
+        MissionStore().request_cancel(mission_id)
+    except MissionError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Cancellation requested.")
+
+
+def _run_saved_mission_cli(store: Any, mission_id: str, orchestrator: Any, *, retry_interrupted: bool = False):
+    from src.assistant.autonomous_runner import AutonomousRunner
+    from src.assistant.goal_planner import InvalidMissionPlan
+    from src.assistant.mission_store import MissionError
+
+    console.print(f"Mission ID: {mission_id}")
     runner = AutonomousRunner(orchestrator=orchestrator)
 
     with console.status("[bold green]Executing DAG...[/bold green]", spinner="dots") as status_spinner:
@@ -403,10 +489,14 @@ def _execute_autonomous_goal_cli(
             console.print(f"  [cyan][>][/cyan] {msg}")
 
         runner.step_callback = on_step
-        final_result = runner.execute_plan(plan, initial_goal=goal_str)
+        try:
+            final_result = runner.execute_saved_mission(store, mission_id, retry_interrupted=retry_interrupted)
+        except (MissionError, InvalidMissionPlan) as exc:
+            raise click.ClickException(str(exc)) from exc
 
-    console.print("\n[bold green][OK] Mission Execution Completed![/bold green]")
-    synthesis = final_result.get("synthesis", "Mission finished successfully.")
+    status = final_result["plan"]["status"].replace("_", " ").capitalize()
+    console.print(f"\nMission status: {status}")
+    synthesis = final_result["final_summary"]
     console.print(
         Panel(Markdown(synthesis), title="[bold green]Executive Mission Synthesis[/bold green]", border_style="green")
     )
@@ -488,49 +578,64 @@ def ats_audit(resume_file: str, job_desc_file: str):
 # Command: Document Intelligence
 # ----------------------------------------------------------------------
 @cli.command("doc")
-@click.argument("file_path", type=click.Path(exists=True))
+@click.argument("file_paths", type=click.Path(exists=True, dir_okay=False, path_type=Path), nargs=-1, required=True)
 @click.option("--query", "-q", default=None, help="Semantic question to ask against the document.")
-def doc_cmd(file_path: str, query: Optional[str]):
-    """Ingest and analyze documents (PDF, Word, Markdown, Excel) via Docling/MinerU."""
-    from src.tools.doc_rag import convert_document_with_docling
+@click.option("--export", "export_filename", help="Save the cited answer as a Word document in the workspace.")
+def doc_cmd(file_paths: tuple[Path, ...], query: Optional[str], export_filename: Optional[str]):
+    """Preview documents or ask a question with source citations."""
+    from langchain_openai import ChatOpenAI
 
-    p = Path(file_path)
-    console.print(f"[bold cyan]Document Intelligence Engine:[/bold cyan] Ingesting {p.name}...")
-
-    with console.status("[bold cyan]Parsing document structure and tables...[/bold cyan]", spinner="dots"):
-        content_bytes = p.read_bytes()
-        res = convert_document_with_docling(p.name, content_bytes)
-        if res:
-            markdown_text, meta = res
-        else:
-            markdown_text = p.read_text(encoding="utf-8", errors="replace")
-            meta = {"filename": p.name, "engine": "native"}
-
-    console.print(
-        f"[bold green][OK] Ingestion Complete[/bold green] [dim](Engine: {meta.get('engine', 'native')})[/dim]"
+    from src.assistant.workspace_tools import generate_word_document
+    from src.config import PROVIDERS, SystemConfig
+    from src.tools.doc_rag import (
+        NO_DOCUMENT_ANSWER,
+        answer_document_question,
+        extract_text_from_file,
+        process_documents_and_build_vector_store,
     )
 
-    if query:
-        console.print(f"\n[bold yellow]Querying Document:[/bold yellow] {query}")
-        from langchain_community.vectorstores import FAISS
-        from langchain_openai import OpenAIEmbeddings
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
+    if export_filename and not query:
+        raise click.UsageError("--export requires --query.")
+    files = []
+    for path in file_paths:
+        uploaded = BytesIO(path.read_bytes())
+        uploaded.name = path.name
+        files.append(uploaded)
 
-        with console.status("[bold cyan]Building vector index and querying...[/bold cyan]", spinner="dots"):
-            splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
-            chunks = splitter.split_text(markdown_text)
-            try:
-                embeddings = OpenAIEmbeddings()
-                db = FAISS.from_texts(chunks, embeddings)
-                docs = db.similarity_search(query, k=3)
-                answer = "\n\n---\n\n".join([d.page_content for d in docs])
-                console.print(Panel(answer, title="[bold green]Relevant Excerpts[/bold green]"))
-            except Exception as e:
-                console.print(f"[bold red]Vector retrieval fallback error:[/bold red] {e}")
-                console.print(Panel(markdown_text[:2000] + "\n...", title="Document Preview"))
-    else:
-        preview = markdown_text[:1500] + ("\n\n...[dim](truncated)[/dim]" if len(markdown_text) > 1500 else "")
-        console.print(Panel(Markdown(preview), title=f"[bold cyan]{p.name} Structure[/bold cyan]"))
+    if not query:
+        for uploaded in files:
+            answer, metadata = extract_text_from_file(uploaded)
+            if metadata.get("error"):
+                raise click.ClickException(answer)
+            preview = answer[:1500] + ("\n\n… (truncated)" if len(answer) > 1500 else "")
+            console.print(Panel(Markdown(preview), title=uploaded.name))
+        return
+
+    config = SystemConfig.from_env()
+    if not config.api_key:
+        raise click.ClickException("Configure an API key for the selected provider before querying.")
+    with console.status("Indexing documents and finding supporting passages..."):
+        index, _, status = process_documents_and_build_vector_store(
+            files, api_provider=config.api_provider, api_key=config.api_key
+        )
+        if index is None:
+            raise click.ClickException(status)
+        try:
+            model = ChatOpenAI(
+                model=config.model_name,
+                api_key=config.api_key,
+                base_url=config.base_url or PROVIDERS[config.api_provider]["base_url"],
+                temperature=config.temperature,
+                timeout=config.timeout_seconds,
+            )
+            answer = answer_document_question(index, query, model)
+        except Exception as exc:
+            raise click.ClickException(f"Document question failed: {exc}") from exc
+    console.print(Panel(Markdown(answer), title="Document answer"))
+    if export_filename and answer != NO_DOCUMENT_ANSWER:
+        console.print(
+            generate_word_document.invoke({"filename": export_filename, "title": query, "markdown_content": answer})
+        )
 
 
 # ----------------------------------------------------------------------
@@ -695,6 +800,9 @@ def gateway_cmd(telegram: bool, token: Optional[str]):
             "[dim]Set TELEGRAM_BOT_TOKEN in your environment or run: jarvis gateway --token <your_token>[/dim]"
         )
         return
+
+    if not gw.allowed_chat_ids:
+        raise click.ClickException("Set TELEGRAM_ALLOWED_USERS to the numeric Telegram user IDs allowed to connect.")
 
     console.print("[bold cyan]Omnichannel Gateway:[/bold cyan] Verifying bot credentials...")
     info = gw.get_me()

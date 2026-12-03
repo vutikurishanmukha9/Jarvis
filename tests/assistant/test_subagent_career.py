@@ -42,10 +42,14 @@ def test_calculate_deep_ats_metrics_calculation() -> None:
     assert 0.0 <= float(metrics["ats_score"]) <= 100.0
 
 
-def test_get_salary_and_role_estimate_logic() -> None:
-    """Test salary and seniority prediction based on resume text."""
+def test_get_salary_and_role_estimate_logic(monkeypatch) -> None:
+    """Check the tool's formatting and range using a known model result."""
+    monkeypatch.setattr(
+        "src.modules.career.career_bridge.analyze_resume",
+        lambda _: ("Python Developer", [], 2_000_000, {"features": {"years_experience": 5}}),
+    )
     resume = "Senior Python Developer with 5 years experience in machine learning, PyTorch, and distributed systems."
     estimate = get_salary_and_role_estimate(resume_text=resume)
-    assert isinstance(estimate, dict)
-    assert "job_title" in estimate
-    assert "salary_estimate" in estimate
+    assert estimate["job_title"] == "Python Developer"
+    assert estimate["experience_years"] == 5
+    assert estimate["salary_estimate"]["range"] == {"min": 1_700_000, "max": 2_300_000}

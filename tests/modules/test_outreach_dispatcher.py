@@ -4,7 +4,7 @@ Tests for EmailDispatcher: validation, simulated campaign delivery, and Excel au
 
 from pathlib import Path
 
-from src.modules.outreach.email_dispatcher import EmailDispatcher
+from src.modules.outreach.email_dispatcher import EmailDispatcher, review_campaign
 
 
 def test_email_dispatcher_empty_recipients():
@@ -68,3 +68,36 @@ def test_email_dispatcher_live_smtp_failure_without_credentials():
     )
     assert res["status"] == "error"
     assert "SMTP" in res["message"]
+
+
+def test_reviewed_email_uses_durable_delivery_state(tmp_path, monkeypatch):
+    """Simulate loss of confirmation, then confirm a reviewed retry only once."""
+    from smtplib import SMTPServerDisconnected
+    from unittest.mock import Mock
+
+    monkeypatch.chdir(tmp_path)
+    smtp = Mock()
+    smtp.sendmail.side_effect = [SMTPServerDisconnected("Connection closed"), {}]
+    connect = Mock(return_value=smtp)
+    monkeypatch.setattr("src.modules.outreach.email_dispatcher.smtplib.SMTP", connect)
+    recipients = [{"email": "owner@example.com", "firstName": "Ada"}]
+    sender = "sender@example.com"
+    approval, messages = review_campaign("Subject", "Hello {firstName}", recipients, None, sender)
+    assert messages == [("owner@example.com", "Subject", "Hello Ada")]
+    options = {
+        "recipients": recipients,
+        "simulated": False,
+        "delay_seconds": 0,
+        "smtp_config": {"host": "smtp.example.com", "from_email": sender},
+        "approval": approval,
+    }
+    assert EmailDispatcher.dispatch("Edited subject", "Hello {firstName}", **options)["status"] == "error"
+    connect.assert_not_called()
+    first = EmailDispatcher.dispatch("Subject", "Hello {firstName}", **options)
+    assert first["delivery_logs"][0]["status"] == "Needs review (delivery unknown)"
+    EmailDispatcher.dispatch("Subject", "Hello {firstName}", **options)
+    smtp.sendmail.assert_called_once()
+    approved = EmailDispatcher.dispatch("Subject", "Hello {firstName}", **options, retry_unknown=True)
+    assert approved["delivery_logs"][0]["status"] == "Accepted by SMTP server"
+    EmailDispatcher.dispatch("Subject", "Hello {firstName}", **options, retry_unknown=True)
+    assert smtp.sendmail.call_count == 2

@@ -159,28 +159,30 @@ class SystemConfig(BaseModel):
         return max(0.0, min(1.0, float(v)))
 
     @classmethod
-    def from_env(cls) -> "SystemConfig":
+    def from_env(cls, api_provider: Optional[str] = None) -> "SystemConfig":
         """Build validated config from environment variables, .env, or .streamlit/secrets.toml."""
-        provider = os.getenv("JARVIS_PROVIDER", "OpenRouter")
-        key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-        model = os.getenv("JARVIS_MODEL", "openai/gpt-4o")
-
-        # Fallback to .streamlit/secrets.toml if env is unset
+        key_vars = {"OpenRouter": "OPENROUTER_API_KEY", "OpenAI": "OPENAI_API_KEY", "Custom": "JARVIS_API_KEY"}
+        provider = api_provider or os.getenv("JARVIS_PROVIDER")
+        if not provider:
+            provider = "OpenAI" if os.getenv("OPENAI_API_KEY") and not os.getenv("OPENROUTER_API_KEY") else "OpenRouter"
+        provider = cls.validate_provider(provider)
+        key = os.getenv(key_vars[provider]) or ""
         if not key:
             secrets_path = Path(".streamlit/secrets.toml")
-            if secrets_path.exists():
-                try:
-                    import tomllib
+            try:
+                import tomllib
 
-                    with open(secrets_path, "rb") as f:
-                        secrets_data = tomllib.load(f)
-                    key = secrets_data.get("OPENROUTER_API_KEY") or secrets_data.get("OPENAI_API_KEY") or ""
-                    if key.startswith("sk-or-v1-"):
-                        provider = "OpenRouter"
-                        os.environ["OPENROUTER_API_KEY"] = key
-                    elif key:
-                        os.environ["OPENAI_API_KEY"] = key
-                except Exception:
-                    pass
+                with secrets_path.open("rb") as f:
+                    secrets_data = tomllib.load(f)
+                if not api_provider and not os.getenv("JARVIS_PROVIDER"):
+                    if secrets_data.get("OPENAI_API_KEY") and not secrets_data.get("OPENROUTER_API_KEY"):
+                        provider = "OpenAI"
+                secret = secrets_data.get(key_vars[provider])
+                if isinstance(secret, str):
+                    key = secret
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
 
-        return cls(api_provider=provider, api_key=key, model_name=model)
+        model = os.getenv("JARVIS_MODEL") or PROVIDERS[provider]["default_model"]
+        base_url = os.getenv("JARVIS_BASE_URL") if provider == "Custom" else None
+        return cls(api_provider=provider, api_key=key, model_name=model, base_url=base_url)

@@ -15,6 +15,8 @@ import numpy as np
 from langchain_core.tools import BaseTool, tool
 from PIL import Image
 
+from ...tool_state import ToolState, get_tool_state
+
 logger = logging.getLogger(__name__)
 
 # Ensure Jarvis project root and vendored visionocr (PaddleOCR) are discoverable on sys.path
@@ -31,10 +33,6 @@ if _PADDLEOCR_DIR.exists() and str(_PADDLEOCR_DIR) not in sys.path:
 _LANGCHAIN_PADDLE_DIR = _PADDLEOCR_DIR / "langchain-paddleocr"
 if _LANGCHAIN_PADDLE_DIR.exists() and str(_LANGCHAIN_PADDLE_DIR) not in sys.path:
     sys.path.insert(0, str(_LANGCHAIN_PADDLE_DIR))
-
-# Store active images in memory for agent tools
-_ACTIVE_IMAGES: Dict[str, Dict[str, Any]] = {}
-_ANNOTATED_IMAGE_BUFFER: List[Tuple[str, Image.Image]] = []
 
 _PADDLEOCR_AVAILABLE: Optional[bool] = None
 _paddleocr_lock = threading.Lock()
@@ -133,15 +131,14 @@ def extract_text_paddleocr(image_input: Any, lang: str = "en", use_angle_cls: bo
 
 def get_and_clear_annotated_images() -> List[Tuple[str, Image.Image]]:
     """Retrieve and clear annotated images buffer for UI rendering."""
-    global _ANNOTATED_IMAGE_BUFFER
-    imgs = list(_ANNOTATED_IMAGE_BUFFER)
-    _ANNOTATED_IMAGE_BUFFER.clear()
+    buffer = get_tool_state().annotated_images
+    imgs = list(buffer)
+    buffer.clear()
     return imgs
 
 
-def register_uploaded_image(file: Any) -> Dict[str, Any]:
+def register_uploaded_image(file: Any, state: Optional[ToolState] = None) -> Dict[str, Any]:
     """Register and preprocess an uploaded image file."""
-    global _ACTIVE_IMAGES
     filename = file.name
     try:
         content = file.getvalue()
@@ -154,7 +151,7 @@ def register_uploaded_image(file: Any) -> Dict[str, Any]:
 
         img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
 
-        _ACTIVE_IMAGES[filename] = {
+        (state or get_tool_state()).active_images[filename] = {
             "pil": pil_img,
             "bgr": img_bgr,
             "rgb": img_np,
@@ -168,10 +165,9 @@ def register_uploaded_image(file: Any) -> Dict[str, Any]:
         return {"status": "error", "filename": filename, "error": str(e)}
 
 
-def clear_active_images():
+def clear_active_images(state: Optional[ToolState] = None) -> None:
     """Clear all registered images."""
-    global _ACTIVE_IMAGES
-    _ACTIVE_IMAGES.clear()
+    (state or get_tool_state()).active_images.clear()
 
 
 def analyze_image_deep(filename: Optional[str] = None) -> Dict[str, Any]:
@@ -182,12 +178,13 @@ def analyze_image_deep(filename: Optional[str] = None) -> Dict[str, Any]:
     3. Color extraction (K-Means)
     4. Image quality statistics
     """
-    global _ACTIVE_IMAGES, _ANNOTATED_IMAGE_BUFFER
-    if not _ACTIVE_IMAGES:
+    state = get_tool_state()
+    active_images = state.active_images
+    if not active_images:
         return {"error": "No active images uploaded to analyze."}
 
-    target_name = filename if (filename and filename in _ACTIVE_IMAGES) else list(_ACTIVE_IMAGES.keys())[0]
-    img_data = _ACTIVE_IMAGES[target_name]
+    target_name = filename if filename is not None and filename in active_images else next(iter(active_images))
+    img_data = active_images[target_name]
     bgr_img = img_data["bgr"]
     pil_img = img_data["pil"]
 
@@ -234,7 +231,7 @@ def analyze_image_deep(filename: Optional[str] = None) -> Dict[str, Any]:
             # Save annotated image to buffer
             annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
             annotated_pil = Image.fromarray(annotated_rgb)
-            _ANNOTATED_IMAGE_BUFFER.append((target_name, annotated_pil))
+            state.annotated_images.append((target_name, annotated_pil))
         except Exception as e:
             logger.warning(f"YOLO detection error: {str(e)}")
             analysis_results["objects_error"] = str(e)
@@ -309,11 +306,12 @@ def analyze_uploaded_images(query: str = "Perform comprehensive vision analysis 
     identify colors, assess visual quality, and generate annotated bounding box figures.
     Use this tool whenever the user asks about an uploaded image, screenshot, chart, diagram, or photo.
     """
-    if not _ACTIVE_IMAGES:
+    active_images = get_tool_state().active_images
+    if not active_images:
         return "No images have been uploaded yet. Please upload an image (PNG, JPG, WEBP) to inspect it."
 
     results = []
-    for filename in _ACTIVE_IMAGES.keys():
+    for filename in active_images:
         data = analyze_image_deep(filename)
         out = f"=== Vision Analysis for {filename} ===\n"
         out += f"- Dimensions: {data.get('dimensions', 'N/A')}\n"
@@ -355,11 +353,12 @@ def extract_scene_text_ocr(image_name: Optional[str] = None) -> str:
     If image_name is not provided, extracts text from the most recently uploaded image.
     Returns the recognized text, line count, bounding boxes, and recognition confidence scores.
     """
-    if not _ACTIVE_IMAGES:
+    active_images = get_tool_state().active_images
+    if not active_images:
         return "No images have been uploaded yet. Please upload an image first."
 
-    target = image_name if (image_name and image_name in _ACTIVE_IMAGES) else list(_ACTIVE_IMAGES.keys())[-1]
-    img_data = _ACTIVE_IMAGES[target]
+    target = image_name if image_name is not None and image_name in active_images else next(reversed(active_images))
+    img_data = active_images[target]
     res = extract_text_paddleocr(img_data["bgr"])
     if not res:
         # Fallback to Tesseract

@@ -34,6 +34,11 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
+try:
+    from langgraph.channels.delta import DeltaChannel
+except ImportError:
+    DeltaChannel = None
+
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend, StateBackend
 from deepagents.backends.composite import _route_for_path
 from deepagents.backends.protocol import (
@@ -1059,11 +1064,16 @@ def _file_data_delta_reducer(
     return result
 
 
+_file_data_channel = (
+    DeltaChannel(_file_data_delta_reducer, snapshot_frequency=50) if DeltaChannel is not None else _file_data_reducer
+)
+
+
 class FilesystemState(AgentState):
     """State for the filesystem middleware."""
 
-    files: Annotated[NotRequired[dict[str, FileData]], DeltaChannel(_file_data_delta_reducer, snapshot_frequency=50)]  # ty: ignore[invalid-argument-type]
-    """Files in the filesystem. Uses DeltaChannel with snapshots every ~50 pregel steps to bound read depth."""
+    files: Annotated[NotRequired[dict[str, FileData]], _file_data_channel]  # ty: ignore[invalid-argument-type]
+    """Files written by the filesystem middleware."""
 
 
 GREP_GLOB_DESCRIPTION = (

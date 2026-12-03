@@ -52,37 +52,36 @@ def get_salary_and_role_estimate(resume_text: str) -> Dict[str, Any]:
     try:
         predicted_job, matches, predicted_salary, salary_details = analyze_resume(resume_text)
         features = salary_details.get("features", {})
-        base_sal = int(predicted_salary) if predicted_salary else 1500000
+        base_sal = int(predicted_salary) if predicted_salary else 0
         return {
             "job_title": predicted_job,
             "category": "Technology"
             if any(t in str(predicted_job).lower() for t in ["engineer", "developer", "data", "software", "tech"])
             else "General",
             "matches": matches,
+            "engine": salary_details.get("engine", "local model"),
             "salary_estimate": {
                 "base": base_sal,
                 "range": {"min": int(base_sal * 0.85), "max": int(base_sal * 1.15)},
                 "currency": "₹",
                 "confidence": "High" if features.get("years_experience", 0) > 0 else "Moderate",
-            },
+            }
+            if base_sal > 0
+            else {},
             "experience_years": features.get("years_experience", 0),
             "education_level": features.get("education_level", "Degree / Professional"),
         }
     except Exception as e:
         logger.error(f"Salary and role estimation failed: {str(e)}")
         return {
-            "job_title": "Software Professional",
-            "category": "Technology",
+            "job_title": "Unavailable",
+            "category": "Unavailable",
+            "engine": "unavailable",
             "matches": [],
-            "salary_estimate": {
-                "base": 1500000,
-                "range": {"min": 1200000, "max": 1800000},
-                "currency": "₹",
-                "confidence": "Moderate",
-            },
-            "experience_years": 3,
-            "education_level": "Bachelor / Master",
-            "error": str(e),
+            "salary_estimate": {},
+            "experience_years": None,
+            "education_level": None,
+            "error": "Career models are unavailable.",
         }
 
 

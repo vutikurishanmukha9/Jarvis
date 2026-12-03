@@ -3,7 +3,7 @@ Unit tests for J.A.R.V.I.S. 3-Tier Web Intelligence Matrix
 (Scrapling Adaptive Scraper, Crawl4AI Dynamic Crawler, Firecrawl Site Mapper).
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from src.tools.web import (
     crawl_web_dynamic,
@@ -30,7 +30,7 @@ def test_scrape_web_adaptive_ssrf_blocked():
     """Verify that private IP addresses are blocked by scrape_web_adaptive."""
     res = scrape_web_adaptive.invoke({"url": "http://127.0.0.1:8080/admin"})
     assert "[Security Blocked]" in res
-    assert "private/internal IP" in res
+    assert "non-public address" in res
 
 
 def test_scrape_web_adaptive_success():
@@ -48,12 +48,8 @@ def test_scrape_web_adaptive_success():
     </html>
     """.encode("utf-8")
 
-    mock_resp = MagicMock()
-    mock_resp.content = sample_html
-    mock_resp.raise_for_status.return_value = None
-
     with (
-        patch("src.tools.web._fetch_with_safe_redirects", return_value=mock_resp),
+        patch("src.tools.web.fetch_public_page", return_value=(sample_html.decode(), "https://example.com/quantum")),
         patch("src.tools.web._validate_url", return_value=""),
     ):
         res = scrape_web_adaptive.invoke(
@@ -77,15 +73,9 @@ def test_crawl_web_dynamic_ssrf_blocked():
 def test_crawl_web_dynamic_fallback():
     """Verify that crawl_web_dynamic falls back safely to reader when dynamic crawler is uninitialized."""
     html_bytes = b"<html><head><title>Test App</title></head><body><p>Mocked safe reader content</p></body></html>"
-    mock_resp = MagicMock()
-    mock_resp.content = html_bytes
-    mock_resp.iter_content.return_value = [html_bytes]
-    mock_resp.headers = {"Content-Length": str(len(html_bytes))}
-    mock_resp.raise_for_status.return_value = None
-
     with (
         patch("src.tools.web._validate_url", return_value=""),
-        patch("src.tools.web._fetch_with_safe_redirects", return_value=mock_resp),
+        patch("src.tools.web.fetch_public_page", return_value=(html_bytes.decode(), "https://example.com/spa-app")),
     ):
         res = crawl_web_dynamic.invoke({"url": "https://example.com/spa-app"})
 
@@ -112,12 +102,8 @@ def test_map_website_urls_native_sitemapper():
     </html>
     """.encode("utf-8")
 
-    mock_resp = MagicMock()
-    mock_resp.content = sample_html
-    mock_resp.raise_for_status.return_value = None
-
     with (
-        patch("src.tools.web._fetch_with_safe_redirects", return_value=mock_resp),
+        patch("src.tools.web.fetch_public_page", return_value=(sample_html.decode(), "https://pytorch.org")),
         patch("src.tools.web._validate_url", return_value=""),
     ):
         # Filter for 'distributed'
