@@ -15,7 +15,7 @@ from src.modules.career.scorer.config import SKILLS_TAXONOMY_PATH
 logger = logging.getLogger(__name__)
 
 
-def extract_skills(text: str) -> Dict[str, set]:
+def extract_skills(text: str) -> Dict[str, set[str]]:
     """
     Extract technical skills and technologies from text using comprehensive taxonomy.
     Returns categorized skills with normalized names.
@@ -32,7 +32,7 @@ def extract_skills(text: str) -> Dict[str, set]:
         return _extract_skills_basic(text_lower)
 
     # Initialize categorized skills
-    categorized_skills = {
+    categorized_skills: Dict[str, set[str]] = {
         "programming_languages": set(),
         "web_frameworks": set(),
         "databases": set(),
@@ -59,7 +59,7 @@ def extract_skills(text: str) -> Dict[str, set]:
                 # Escape special regex characters in variation
                 escaped_variation = re.escape(variation)
                 # Use word boundaries for accurate matching
-                pattern = r"\b" + escaped_variation + r"\b"
+                pattern = r"(?<![\w+#])" + escaped_variation + r"(?![\w+#])"
 
                 if re.search(pattern, text_lower, re.IGNORECASE):
                     # Add canonical skill name
@@ -69,21 +69,21 @@ def extract_skills(text: str) -> Dict[str, set]:
     return categorized_skills
 
 
-def _extract_skills_basic(text_lower: str) -> Dict[str, set]:
+def _extract_skills_basic(text_lower: str) -> Dict[str, set[str]]:
     """Fallback basic skills extraction if taxonomy file is not available"""
     skill_patterns = {
-        "programming_languages": r"\b(python|java|javascript|typescript|c\+\+|c#|ruby|php|swift|kotlin|go|rust|scala|r|matlab)\b",
-        "web_frameworks": r"\b(html|css|react|angular|vue|node\.?js|express|django|flask|spring|asp\.net)\b",
-        "databases": r"\b(sql|mysql|postgresql|mongodb|redis|oracle|sqlite|cassandra|dynamodb)\b",
-        "cloud_platforms": r"\b(aws|azure|gcp)\b",
-        "devops_tools": r"\b(docker|kubernetes|jenkins|terraform|ansible|git|github|gitlab)\b",
-        "data_science_ml": r"\b(machine learning|deep learning|tensorflow|pytorch|scikit-learn|pandas|numpy|matplotlib|nlp|computer vision)\b",
-        "other_technologies": r"\b(rest|api|microservices|ci/cd|linux|unix|windows|bash|powershell)\b",
-        "methodologies": r"\b(agile|scrum)\b",
-        "soft_skills": r"\b(leadership|communication|problem solving|team work|analytical|project management)\b",
+        "programming_languages": r"(?<![\w+#])(python|java|javascript|typescript|c\+\+|c#|ruby|php|swift|kotlin|go|rust|scala|r|matlab)(?![\w+#])",
+        "web_frameworks": r"(?<![\w+#])(html|css|react|angular|vue|node\.?js|express|django|flask|spring|asp\.net|\.net)(?![\w+#])",
+        "databases": r"(?<![\w+#])(sql|mysql|postgresql|mongodb|redis|oracle|sqlite|cassandra|dynamodb)(?![\w+#])",
+        "cloud_platforms": r"(?<![\w+#])(aws|azure|gcp)(?![\w+#])",
+        "devops_tools": r"(?<![\w+#])(docker|kubernetes|jenkins|terraform|ansible|git|github|gitlab)(?![\w+#])",
+        "data_science_ml": r"(?<![\w+#])(machine learning|deep learning|tensorflow|pytorch|scikit-learn|pandas|numpy|matplotlib|nlp|computer vision)(?![\w+#])",
+        "other_technologies": r"(?<![\w+#])(rest|api|microservices|ci/cd|linux|unix|windows|bash|powershell)(?![\w+#])",
+        "methodologies": r"(?<![\w+#])(agile|scrum)(?![\w+#])",
+        "soft_skills": r"(?<![\w+#])(leadership|communication|problem solving|team work|analytical|project management)(?![\w+#])",
     }
 
-    categorized_skills = {}
+    categorized_skills: Dict[str, set[str]] = {}
     for category, pattern in skill_patterns.items():
         matches = re.findall(pattern, text_lower, re.IGNORECASE)
         categorized_skills[category] = set(matches)

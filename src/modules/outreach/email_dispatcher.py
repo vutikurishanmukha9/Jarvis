@@ -80,7 +80,8 @@ class _DeliveryReceipts:
 
     def status(self, key):
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT state FROM receipts WHERE id=?", (key,)).fetchone()[0]
+            row = db.execute("SELECT state FROM receipts WHERE id=?", (key,)).fetchone()
+            return row[0] if row else "unknown"
 
     def claim(self, key: str) -> FileLock:
         return FileLock(self.path.with_suffix(f".{sha256(key.encode()).hexdigest()}.lock"), timeout=0)
@@ -98,6 +99,8 @@ def _valid_address(value: str) -> bool:
 
 def _send_reviewed_message(server, receipts, key, sender, message, retry_unknown) -> str:
     recipient, subject, body = message
+    if "\r" in subject or "\n" in subject:
+        return "Failed (Invalid Subject)"
     try:
         with receipts.claim(key):
             if not receipts.start(key, retry_unknown):
@@ -166,7 +169,7 @@ class EmailDispatcher:
         failed_count = 0
         delivery_logs: List[Dict[str, Any]] = []
 
-        server = None
+        server: smtplib.SMTP | None = None
         sender = (smtp_config or {}).get("from_email", "")
         digest, reviewed_messages = review_campaign(subject_template, body_template, recipients, global_tags, sender)
         if not simulated and (
@@ -193,8 +196,12 @@ class EmailDispatcher:
                 user = smtp_config.get("user", "")
                 pwd = smtp_config.get("password", "")
 
-                server = smtplib.SMTP(host, port, timeout=15)
-                server.starttls(context=ssl.create_default_context())
+                context = ssl.create_default_context()
+                if port == 465:
+                    server = smtplib.SMTP_SSL(host, port, timeout=15, context=context)
+                else:
+                    server = smtplib.SMTP(host, port, timeout=15)
+                    server.starttls(context=context)
                 if user and pwd:
                     server.login(user, pwd)
             except Exception as e:
@@ -213,60 +220,67 @@ class EmailDispatcher:
         campaign_id = f"camp_{uuid.uuid4().hex}"
         start_time = time.strftime("%Y-%m-%d %H:%M:%S")
 
-        for idx, rec in enumerate(recipients):
-            remaining_timeout(15)
-            email_addr, rendered_subj, _ = reviewed_messages[idx]
-            if not _valid_address(email_addr):
-                failed_count += 1
-                delivery_logs.append(
-                    {
-                        "recipient": email_addr or f"Row {idx + 1}",
-                        "name": rec.get("firstName", "Unknown"),
-                        "company": rec.get("company", "Unknown"),
-                        "status": "Failed (Invalid Email)",
-                        "timestamp": time.strftime("%H:%M:%S"),
-                    }
-                )
-                continue
-
-            if simulated:
-                # Sandboxed execution simulation
-                time.sleep(delay_seconds)
-                sent_count += 1
-                delivery_logs.append(
-                    {
-                        "recipient": email_addr,
-                        "name": rec.get("firstName", "there"),
-                        "company": rec.get("company", "your organization"),
-                        "status": "Simulated Sent",
-                        "subject": rendered_subj,
-                        "timestamp": time.strftime("%H:%M:%S"),
-                    }
-                )
-            elif receipts is not None and server is not None:
-                receipt_key = f"{digest}:{idx}"
-                status = _send_reviewed_message(
-                    server, receipts, receipt_key, sender, reviewed_messages[idx], retry_unknown
-                )
-                if status == "Accepted by SMTP server":
-                    sent_count += 1
-                elif not status.startswith("Skipped"):
+        try:
+            for idx, rec in enumerate(recipients):
+                remaining_timeout(15)
+                email_addr, rendered_subj, _ = reviewed_messages[idx]
+                if not _valid_address(email_addr):
                     failed_count += 1
-                delivery_logs.append(
-                    {
-                        "recipient": email_addr,
-                        "status": status,
-                        "subject": rendered_subj,
-                        "timestamp": time.strftime("%H:%M:%S"),
-                    }
-                )
-                time.sleep(delay_seconds)
+                    delivery_logs.append(
+                        {
+                            "recipient": email_addr or f"Row {idx + 1}",
+                            "name": rec.get("firstName", "Unknown"),
+                            "company": rec.get("company", "Unknown"),
+                            "status": "Failed (Invalid Email)",
+                            "timestamp": time.strftime("%H:%M:%S"),
+                        }
+                    )
+                    continue
 
-        if server:
-            try:
-                server.quit()
-            except Exception as exc:
-                logger.debug("SMTP connection cleanup failed: %s", exc)
+                if "\r" in rendered_subj or "\n" in rendered_subj:
+                    failed_count += 1
+                    delivery_logs.append({"recipient": email_addr, "status": "Failed (Invalid Subject)"})
+                    continue
+
+                if simulated:
+                    # Sandboxed execution simulation
+                    time.sleep(delay_seconds)
+                    sent_count += 1
+                    delivery_logs.append(
+                        {
+                            "recipient": email_addr,
+                            "name": rec.get("firstName", "there"),
+                            "company": rec.get("company", "your organization"),
+                            "status": "Simulated Sent",
+                            "subject": rendered_subj,
+                            "timestamp": time.strftime("%H:%M:%S"),
+                        }
+                    )
+                elif receipts is not None and server is not None:
+                    receipt_key = f"{digest}:{idx}"
+                    status = _send_reviewed_message(
+                        server, receipts, receipt_key, sender, reviewed_messages[idx], retry_unknown
+                    )
+                    if status == "Accepted by SMTP server":
+                        sent_count += 1
+                    elif not status.startswith("Skipped"):
+                        failed_count += 1
+                    delivery_logs.append(
+                        {
+                            "recipient": email_addr,
+                            "status": status,
+                            "subject": rendered_subj,
+                            "timestamp": time.strftime("%H:%M:%S"),
+                        }
+                    )
+                    time.sleep(delay_seconds)
+        finally:
+            if server:
+                try:
+                    server.quit()
+                except Exception as exc:
+                    logger.debug("SMTP connection cleanup failed: %s", exc)
+                    server.close()
 
         # Generate Excel Audit Sheet in workspace
         audit_filename = f"outreach_audit_{campaign_id}.xlsx"

@@ -119,6 +119,7 @@ class ProfileManager:
             if not isinstance(memories, list):
                 return []
             # Migrate old entries that lack new fields
+            memories = [entry for entry in memories if isinstance(entry, dict) and entry.get("fact")]
             for mem in memories:
                 if "source" not in mem:
                     mem["source"] = "conversation"
@@ -144,18 +145,19 @@ class ProfileManager:
         """
         import uuid
 
-        memories = ProfileManager.load_memories()
-        entry = {
-            "id": f"mem_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
-            "fact": fact.strip(),
-            "category": category,
-            "source": source,
-            "confidence": max(0.0, min(1.0, confidence)),
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "updated_at": None,
-        }
-        memories.append(entry)
-        return ProfileManager._save_memories(memories)
+        with _profile_lock:
+            memories = ProfileManager.load_memories()
+            entry = {
+                "id": f"mem_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
+                "fact": fact.strip(),
+                "category": category,
+                "source": source,
+                "confidence": max(0.0, min(1.0, confidence)),
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": None,
+            }
+            memories.append(entry)
+            return ProfileManager._save_memories(memories)
 
     @staticmethod
     def delete_memory(memory_id: str) -> bool:
@@ -168,15 +170,16 @@ class ProfileManager:
         Returns:
             True if the memory was found and deleted, False otherwise.
         """
-        memories = ProfileManager.load_memories()
-        original_count = len(memories)
-        memories = [m for m in memories if m.get("id") != memory_id]
+        with _profile_lock:
+            memories = ProfileManager.load_memories()
+            original_count = len(memories)
+            memories = [m for m in memories if m.get("id") != memory_id]
 
-        if len(memories) == original_count:
-            logger.warning(f"Memory '{memory_id}' not found for deletion.")
-            return False
+            if len(memories) == original_count:
+                logger.warning(f"Memory '{memory_id}' not found for deletion.")
+                return False
 
-        return ProfileManager._save_memories(memories)
+            return ProfileManager._save_memories(memories)
 
     @staticmethod
     def update_memory(
@@ -197,26 +200,27 @@ class ProfileManager:
         Returns:
             True if the memory was found and updated, False otherwise.
         """
-        memories = ProfileManager.load_memories()
-        found = False
+        with _profile_lock:
+            memories = ProfileManager.load_memories()
+            found = False
 
-        for mem in memories:
-            if mem.get("id") == memory_id:
-                if new_fact is not None:
-                    mem["fact"] = new_fact.strip()
-                if new_category is not None:
-                    mem["category"] = new_category
-                if new_confidence is not None:
-                    mem["confidence"] = max(0.0, min(1.0, new_confidence))
-                mem["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                found = True
-                break
+            for mem in memories:
+                if mem.get("id") == memory_id:
+                    if new_fact is not None:
+                        mem["fact"] = new_fact.strip()
+                    if new_category is not None:
+                        mem["category"] = new_category
+                    if new_confidence is not None:
+                        mem["confidence"] = max(0.0, min(1.0, new_confidence))
+                    mem["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    found = True
+                    break
 
-        if not found:
-            logger.warning(f"Memory '{memory_id}' not found for update.")
-            return False
+            if not found:
+                logger.warning(f"Memory '{memory_id}' not found for update.")
+                return False
 
-        return ProfileManager._save_memories(memories)
+            return ProfileManager._save_memories(memories)
 
     @staticmethod
     def clear_memories() -> bool:
@@ -241,8 +245,8 @@ class ProfileManager:
             recent = sorted_mems[:10]
             memory_bullets = "\n".join(
                 [
-                    f"- [{m.get('category', 'general')}] {m['fact']} "
-                    f"(confidence: {m.get('confidence', 1.0):.1f}, logged {m['timestamp']})"
+                    f"- [{m.get('category', 'general')}] {m.get('fact', '')} "
+                    f"(confidence: {m.get('confidence', 1.0):.1f}, logged {m.get('timestamp', 'unknown')})"
                     for m in recent
                 ]
             )

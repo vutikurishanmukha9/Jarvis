@@ -9,9 +9,11 @@ Document Intelligence, Vision Inspection, and Web Matrix Operations.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,6 +25,8 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+logger = logging.getLogger(__name__)
+
 # Configure Windows UTF-8 Terminal Stream
 if sys.platform == "win32":
     try:
@@ -30,8 +34,8 @@ if sys.platform == "win32":
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        logger.debug("Terminal encoding unavailable: %s", exc)
 
 # Initialize Rich Console with robust terminal settings
 console = Console(force_terminal=True, legacy_windows=False)
@@ -59,7 +63,7 @@ def print_banner(persona: str = "Executive Assistant", model: str = "Default"):
 
     status_table.add_row("Persona:", persona, "Model:", model)
     status_table.add_row(
-        "Guardrails AI:",
+        "Guardrails:",
         "[bold green]ACTIVE (Ingress & Egress)[/bold green]",
         "Process Sandbox:",
         "[bold cyan]Win32 Kernel Job Object[/bold cyan]",
@@ -79,9 +83,9 @@ def print_banner(persona: str = "Executive Assistant", model: str = "Default"):
 
 @click.group(invoke_without_command=True)
 @click.pass_context
-@click.option("--persona", default="Executive Assistant", help="Agent persona to adopt.")
+@click.option("--persona", default="JARVIS Supreme", help="Agent persona to adopt.")
 @click.option("--model", default=None, help="LLM model name (e.g. openai/gpt-4o, deepseek/deepseek-chat).")
-@click.option("--no-guardrails", is_flag=True, help="Disable Guardrails AI safety inspection.")
+@click.option("--no-guardrails", is_flag=True, help="Disable guardrails safety inspection.")
 def cli(ctx: click.Context, persona: str, model: Optional[str], no_guardrails: bool):
     """J.A.R.V.I.S. — Autonomous Multi-Modal Agent Intelligence Platform."""
     if ctx.invoked_subcommand is None:
@@ -131,9 +135,9 @@ def doctor_cmd():
 # Command: Interactive Chat
 # ----------------------------------------------------------------------
 @cli.command("chat")
-@click.option("--persona", default="Executive Assistant", help="Agent persona to adopt.")
+@click.option("--persona", default="JARVIS Supreme", help="Agent persona to adopt.")
 @click.option("--model", default=None, help="LLM model name override.")
-@click.option("--no-guardrails", is_flag=True, help="Disable Guardrails AI.")
+@click.option("--no-guardrails", is_flag=True, help="Disable guardrails.")
 def chat(persona: str, model: Optional[str], no_guardrails: bool):
     """Launch the interactive conversational intelligence session."""
     from langchain_core.messages import AIMessage, HumanMessage
@@ -210,7 +214,7 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
                     console.print(f"[bold cyan]User Role:[/bold cyan] {prof.get('role_description', 'Executive')}")
                     console.print(f"[bold cyan]Active Memories Count:[/bold cyan] {len(mems)}")
                     for m in mems[:5]:
-                        console.print(f"  • {m.get('content', '')} [dim](conf: {m.get('confidence', 1.0)})[/dim]")
+                        console.print(f"  • {m.get('fact', '')} [dim](conf: {m.get('confidence', 1.0)})[/dim]")
                     console.print()
                     continue
 
@@ -307,10 +311,11 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
 
             # Guardrails telemetry notice
             guardrails_meta = result.get("guardrails", {})
-            if guardrails_meta.get("input_interception"):
-                console.print(
-                    f"[bold red]🛡️ Guardrails Intercept:[/bold red] {guardrails_meta.get('input_policy', 'Security violation')}"
-                )
+            for stage in ("input", "output"):
+                decision = guardrails_meta.get(stage) or {}
+                action = decision.get("action_taken")
+                if action in {"blocked", "sanitized"}:
+                    console.print(f"Guardrails {stage} {action}", markup=False)
 
             # Thought step telemetry
             steps = result.get("steps", [])
@@ -318,7 +323,7 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
                 step_lines = []
                 for s in steps:
                     tool_name = s.get("tool", s.get("type", "step"))
-                    duration = s.get("duration", 0.0)
+                    duration = s.get("duration_ms", 0) / 1000
                     step_lines.append(f"• [bold cyan]{tool_name}[/bold cyan] ({duration:.2f}s)")
                 telemetry_text = " | ".join(step_lines)
                 console.print(f"[dim]Thought Trace ({elapsed:.2f}s): {telemetry_text}[/dim]")
@@ -337,9 +342,16 @@ def chat(persona: str, model: Optional[str], no_guardrails: bool):
                 console.print("[dim](No text output generated)[/dim]")
 
             # Render generated charts or files
-            charts = result.get("charts", [])
-            if charts:
-                console.print(f"[magenta]📊 Generated {len(charts)} chart(s) in memory.[/magenta]")
+            figures = result.get("figures", [])
+            if figures:
+                from uuid import uuid4
+
+                from src.assistant.workspace_tools import _resolve_workspace_path, save_workspace_artifact
+
+                for figure in figures:
+                    path = _resolve_workspace_path(f"chart-{uuid4().hex[:12]}.png")
+                    save_workspace_artifact(path, partial(figure.savefig, format="png"))
+                    console.print(f"Chart saved to {path}", markup=False)
 
             # Append to history
             chat_history.append(HumanMessage(content=user_input))
@@ -540,13 +552,21 @@ def ats_audit(resume_file: str, job_desc_file: str):
     interpretation = metrics.get("interpretation", {})
     color = "green" if score >= 80 else "yellow" if score >= 60 else "red"
 
+    salary = salary_info.get("salary_estimate") or {}
+    salary_range = salary.get("range") or {}
+    currency = salary.get("currency", "₹")
+    compensation = (
+        f"{currency}{salary_range['min']:,} – {currency}{salary_range['max']:,}"
+        if "min" in salary_range and "max" in salary_range
+        else "Unavailable"
+    )
     # Score Panel
     console.print(
         Panel(
             f"[bold {color}]ATS Compatibility Score: {score}/100[/bold {color}]\n"
             f"[bold]Rating:[/bold] {interpretation.get('badge', 'N/A')} — {interpretation.get('message', '')}\n"
             f"[bold]Target Role Category:[/bold] {salary_info.get('job_title', 'General')} ({salary_info.get('category', 'Technology')})\n"
-            f"[bold]Market Compensation Band:[/bold] ₹{salary_info.get('salary_range', {}).get('min_sal', 0):,} – ₹{salary_info.get('salary_range', {}).get('max_sal', 0):,}",
+            f"[bold]Market Compensation Band:[/bold] {compensation}",
             title="[bold cyan]ATS Executive Summary[/bold cyan]",
             border_style=color,
         )
@@ -840,8 +860,8 @@ def workspace_cmd(clean: bool):
             try:
                 f.unlink()
                 count += 1
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug("Unable to remove %s: %s", f, exc)
         console.print(f"[green][OK] Cleaned {count} transient audit file(s).[/green]")
 
     _render_workspace_table()

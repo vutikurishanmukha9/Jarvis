@@ -38,7 +38,7 @@ jobs:
           python -m pip install "bandit[toml]>=1.7.10"
 
       - name: Run Bandit Security Analysis
-        run: bandit -c pyproject.toml -r src app.py
+        run: bandit -c pyproject.toml -r src app.py cli.py
 
   # ==========================================
   # 2. DEPENDENCY VULNERABILITY AUDIT
@@ -47,7 +47,6 @@ jobs:
     name: Supply Chain Dependency Audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
 
     steps:
       - name: Checkout Code

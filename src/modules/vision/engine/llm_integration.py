@@ -50,8 +50,8 @@ class LLMProcessor:
         self.torch_dtype = self._setup_dtype(torch_dtype)
 
         # Initialize model and processor
-        self.processor = None
-        self.model = None
+        self.processor: Any = None
+        self.model: Any = None
         self.model_loaded = False
 
         # Load the model
@@ -152,19 +152,18 @@ class LLMProcessor:
             # Process inputs
             if conditional_text:
                 # Conditional image captioning
-                inputs = self.processor(images=pil_image, text=conditional_text, return_tensors="pt").to(
-                    self.device, dtype=self.torch_dtype
-                )
+                inputs = self.processor(images=pil_image, text=conditional_text, return_tensors="pt").to(self.device)
 
                 caption_type = "conditional"
                 logger.info(f"Generating conditional caption with text: '{conditional_text}'")
             else:
                 # Unconditional image captioning
-                inputs = self.processor(images=pil_image, return_tensors="pt").to(self.device, dtype=self.torch_dtype)
+                inputs = self.processor(images=pil_image, return_tensors="pt").to(self.device)
 
                 caption_type = "unconditional"
                 logger.info("Generating unconditional caption")
 
+            inputs["pixel_values"] = inputs["pixel_values"].to(dtype=self.torch_dtype)
             # Generate caption
             with torch.no_grad():
                 output = self.model.generate(
@@ -283,7 +282,10 @@ class LLMProcessor:
             return {"answer": "", "confidence": 0.0, "error": str(e)}
 
     def batch_caption_images(
-        self, images: List[Union[str, Image.Image]], conditional_texts: Optional[List[str]] = None, **generation_kwargs
+        self,
+        images: List[Union[str, Image.Image]],
+        conditional_texts: Optional[List[str | None]] = None,
+        **generation_kwargs,
     ) -> List[Dict[str, Any]]:
         """
         Generate captions for multiple images in batch.

@@ -6,6 +6,7 @@ Provides strict type validation, field constraints, serialization, and schema en
 import re
 import time
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -68,7 +69,7 @@ class GoalPlanModel(BaseModel):
 class MemoryEntryModel(BaseModel):
     """Schema for a persistent memory fact with provenance and confidence."""
 
-    id: str = Field(default_factory=lambda: f"mem_{int(time.time() * 1000)}", description="Unique memory ID")
+    id: str = Field(default_factory=lambda: f"mem_{uuid4().hex}", description="Unique memory ID")
     fact: str = Field(..., min_length=3, description="Fact or directive to remember")
     category: str = Field(
         default="preference", description="Memory category: preference, project, personal, technical, system"
@@ -157,6 +158,6 @@ class OutreachRecipientModel(BaseModel):
         v = v.strip()
         # Basic RFC 5322 regex validation
         pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
-        if not re.match(pattern, v):
+        if not re.fullmatch(pattern, v) or any(not part for part in v.rsplit("@", 1)[-1].split(".")):
             raise ValueError(f"Invalid email address syntax: '{v}'")
         return v

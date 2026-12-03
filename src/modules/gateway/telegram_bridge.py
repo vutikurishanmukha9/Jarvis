@@ -50,6 +50,8 @@ class TelegramGateway:
             self.bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self._orchestrator = orchestrator
         self._owner_orchestrators: dict[str, JarvisOrchestrator] = {}
+        self._owner_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         if allowed_chat_ids is None:
             entries = os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",")
             try:
@@ -73,9 +75,10 @@ class TelegramGateway:
         if self._orchestrator is not None:
             return self._orchestrator
         owner = current_execution().owner
-        if owner not in self._owner_orchestrators:
-            self._owner_orchestrators[owner] = JarvisOrchestrator()
-        return self._owner_orchestrators[owner]
+        with self._owner_lock:
+            if owner not in self._owner_orchestrators:
+                self._owner_orchestrators[owner] = JarvisOrchestrator()
+            return self._owner_orchestrators[owner]
 
     @orchestrator.setter
     def orchestrator(self, val: JarvisOrchestrator) -> None:
@@ -99,13 +102,12 @@ class TelegramGateway:
             logger.warning("TelegramGateway: TELEGRAM_ALLOWED_USERS is empty or invalid.")
             return False
 
-        if self.is_active():
-            logger.info("TelegramGateway is already running.")
-            return True
-
-        self._is_running = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True, name="TelegramGatewayThread")
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                return self._is_running
+            self._is_running = True
+            self._thread = threading.Thread(target=self._poll_loop, daemon=True, name="TelegramGatewayThread")
+            self._thread.start()
         logger.info("TelegramGateway started polling.")
         return True
 
@@ -124,46 +126,62 @@ class TelegramGateway:
         """Run the polling loop synchronously on the calling thread."""
         if not self.is_configured or not self.allowed_chat_ids:
             raise ValueError("Configure the Telegram bot token and allowed users before polling.")
-        self._is_running = True
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                raise RuntimeError("Telegram gateway is already running or stopping.")
+            self._thread = threading.current_thread()
+            self._is_running = True
         self._poll_loop()
 
     def stop(self) -> None:
         """Stop the background polling loop."""
-        self._is_running = False
-        if self._thread:
-            self._thread.join(timeout=3.0)
-            self._thread = None
-        logger.info("TelegramGateway stopped.")
+        with self._lifecycle_lock:
+            self._is_running = False
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        logger.info("TelegramGateway stop requested.")
 
     def _poll_loop(self) -> None:
         """Long-polling update loop for Telegram Bot API."""
-        with httpx.Client(timeout=35.0) as client, ThreadPoolExecutor(max_workers=2) as self._missions:
-            while self._is_running:
-                try:
-                    params = {"offset": self._last_update_id + 1, "timeout": 25}
-                    resp = client.get(f"{self.base_url}/getUpdates", params=params)
-                    if resp.status_code != 200:
-                        logger.debug("Telegram polling status %d: %s", resp.status_code, resp.text)
-                        time.sleep(3.0)
-                        continue
+        try:
+            with httpx.Client(timeout=35.0) as client, ThreadPoolExecutor(max_workers=2) as self._missions:
+                while self._is_running:
+                    try:
+                        params = {"offset": self._last_update_id + 1, "timeout": 25}
+                        resp = client.get(f"{self.base_url}/getUpdates", params=params)
+                        if resp.status_code != 200:
+                            logger.debug("Telegram polling status %d: %s", resp.status_code, resp.text)
+                            time.sleep(3.0)
+                            continue
 
-                    data = resp.json()
-                    if not data.get("ok"):
-                        time.sleep(3.0)
-                        continue
+                        data = resp.json()
+                        if not data.get("ok"):
+                            time.sleep(3.0)
+                            continue
 
-                    updates = data.get("result", [])
-                    for update in updates:
-                        update_id = update.get("update_id", 0)
-                        if update_id > self._last_update_id:
-                            self._last_update_id = update_id
+                        updates = data.get("result", [])
+                        for update in updates:
+                            update_id = update.get("update_id", 0)
+                            if update_id > self._last_update_id:
+                                self._last_update_id = update_id
 
-                        self._handle_update(client, update)
+                            self._handle_update(client, update)
 
-                except Exception as e:
-                    if self._is_running:
-                        logger.debug("Telegram polling exception (%s)", type(e).__name__)
-                        time.sleep(2.0)
+                    except Exception as e:
+                        if self._is_running:
+                            logger.debug("Telegram polling exception (%s)", type(e).__name__)
+                            time.sleep(2.0)
+        finally:
+            self._missions = None
+            with self._owner_lock:
+                for orchestrator in self._owner_orchestrators.values():
+                    orchestrator.close()
+                self._owner_orchestrators.clear()
+            with self._lifecycle_lock:
+                self._is_running = False
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
     def _handle_update(self, client: httpx.Client, update: Dict[str, Any]) -> None:
         """Route incoming message, voice note, or command."""
@@ -224,15 +242,16 @@ class TelegramGateway:
                 self._send_text(client, chat_id, "📁 *Workspace Deliverables:*\n" + "\n".join(lines))
             return
 
-        if text.startswith("/goal"):
-            goal_prompt = text.replace("/goal", "", 1).strip()
+        parts = text.split(maxsplit=1)
+        command, arguments = parts[0], parts[1] if len(parts) > 1 else ""
+        if command == "/goal":
+            goal_prompt = arguments.strip()
             if not goal_prompt:
                 self._send_text(client, chat_id, "⚠️ Please provide a mission description: `/goal <objective>`")
                 return
             self._dispatch_mission(self._execute_remote_goal, client, chat_id, goal_prompt)
             return
 
-        command, _, arguments = text.partition(" ")
         if command == "/cancel":
             try:
                 MissionStore().request_cancel(arguments.strip(), owner=f"telegram:{chat_id}")
@@ -278,8 +297,8 @@ class TelegramGateway:
             return
 
         def run() -> None:
-            with execution_scope(owner=f"telegram:{chat_id}"):
-                callback(client, chat_id, *args, **kwargs)
+            with execution_scope(owner=f"telegram:{chat_id}"), httpx.Client(timeout=35.0) as mission_client:
+                callback(mission_client, chat_id, *args, **kwargs)
 
         self._missions.submit(run)
 
@@ -301,14 +320,18 @@ class TelegramGateway:
 
         try:
             # 1. Fetch file path from Telegram
-            file_meta = client.get(f"{self.base_url}/getFile", params={"file_id": file_id}).json()
+            metadata_response = client.get(f"{self.base_url}/getFile", params={"file_id": file_id})
+            metadata_response.raise_for_status()
+            file_meta = metadata_response.json()
             if not file_meta.get("ok"):
                 self._send_text(client, chat_id, "❌ Could not download voice memo.")
                 return
 
             file_path = file_meta["result"]["file_path"]
             download_url = f"https://api.telegram.org/file/bot{self.bot_token}/{file_path}"
-            audio_bytes = client.get(download_url).content
+            download = client.get(download_url)
+            download.raise_for_status()
+            audio_bytes = download.content
 
             # 2. Transcribe
             trans_res = transcribe_voice_directive(audio_bytes)
@@ -366,10 +389,14 @@ class TelegramGateway:
         store.get(mission_id, owner=owner)
         if not retry_delivery:
             with execution_scope(owner=owner):
-                runner = AutonomousRunner(orchestrator=self._orchestrator or JarvisOrchestrator())
-                result = runner.execute_saved_mission(
-                    store, mission_id, owner=owner, retry_interrupted=retry_interrupted
-                )
+                orchestrator = self._orchestrator or JarvisOrchestrator()
+                try:
+                    result = AutonomousRunner(orchestrator=orchestrator).execute_saved_mission(
+                        store, mission_id, owner=owner, retry_interrupted=retry_interrupted
+                    )
+                finally:
+                    if self._orchestrator is None:
+                        orchestrator.close()
             self._send_text(client, chat_id, result["final_summary"])
         with store.claim(mission_id):
             completed_tasks = {

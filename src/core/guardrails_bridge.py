@@ -1,5 +1,5 @@
 """
-Guardrails AI Bridge & Deep Defense Engine for J.A.R.V.I.S.
+Native guardrails for J.A.R.V.I.S.
 Provides dual-stage (Input / Output) validation, prompt injection defense,
 PII redaction, secret leakage suppression, and full telemetry tracing.
 """
@@ -8,31 +8,14 @@ from __future__ import annotations
 
 import logging
 import re
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from importlib.util import find_spec
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
-
-# Ensure vendored safeguard directory is discoverable on sys.path
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SAFEGUARD_DIR = REPO_ROOT / "safeguard"
-if _SAFEGUARD_DIR.exists() and str(_SAFEGUARD_DIR) not in sys.path:
-    sys.path.insert(0, str(_SAFEGUARD_DIR))
-
-# Try importing Guardrails AI primitives
-_GUARDRAILS_AI_AVAILABLE = False
-Guard = None
-try:
-    from guardrails import Guard as _Guard
-
-    Guard = _Guard
-    _GUARDRAILS_AI_AVAILABLE = True
-except Exception as e:
-    logger.debug("Guardrails AI library not directly active (%s); native hardened engine will serve as primary.", e)
+_GUARDRAILS_AI_AVAILABLE = find_spec("guardrails") is not None
 
 
 @dataclass
@@ -65,7 +48,7 @@ class GuardValidationResult:
 class GuardrailsBridge:
     """
     Centralized Guardrails Enforcement Engine.
-    Combines Guardrails AI framework hooks with zero-latency deterministic
+    Uses deterministic
     AST, regex, entropy, and semantic boundary validators.
     """
 
@@ -102,7 +85,10 @@ class GuardrailsBridge:
     ]
 
     def __init__(self, enable_guardrails_ai: bool = True) -> None:
-        self.enable_guardrails_ai = enable_guardrails_ai and _GUARDRAILS_AI_AVAILABLE
+        # Keep the constructor option for callers of the bridge.
+        self.enable_guardrails_ai = False
+        if enable_guardrails_ai:
+            logger.debug("Guardrails uses the native validators.")
         self._compiled_injections = [re.compile(p) for p in self.INJECTION_PATTERNS]
         self._compiled_secrets = [(re.compile(p), name) for p, name in self.SECRET_PATTERNS]
         self._compiled_pii = [(re.compile(p), name) for p, name in self.PII_PATTERNS]
@@ -123,8 +109,8 @@ class GuardrailsBridge:
             return cls._instance
 
     def is_ai_engine_active(self) -> bool:
-        """Return whether external Guardrails AI framework package is loaded."""
-        return self.enable_guardrails_ai and _GUARDRAILS_AI_AVAILABLE
+        """Return whether external Guardrails AI validators are active."""
+        return self.enable_guardrails_ai
 
     def validate_input(
         self,
@@ -151,7 +137,7 @@ class GuardrailsBridge:
             return GuardValidationResult(
                 passed=True,
                 sanitized_text=prompt,
-                engine="guardrails_ai" if self.is_ai_engine_active() else "hardened_native",
+                engine="hardened_native",
                 latency_ms=latency,
             )
 
@@ -171,21 +157,8 @@ class GuardrailsBridge:
                 if redact_pii:
                     sanitized = pattern.sub(f"[REDACTED_{pii_type.upper().replace(' ', '_')}]", sanitized)
 
-        # 3. Guardrails AI Library Hook (if available)
         engine_name = "hardened_native"
-        if self.is_ai_engine_active() and Guard is not None:
-            engine_name = "guardrails_ai"
-            try:
-                # Active Guardrails instance verification
-                guard = Guard()
-                # Run guardrail state check
-                if hasattr(guard, "parse"):
-                    logger.debug("Guardrails AI parse check succeeded.")
-            except Exception as e:
-                logger.debug("Guardrails AI execution fell back to native engine: %s", e)
-
-        # Determine action
-        passed = (len(violations) == 0) or (risk_score < 0.85 and not fail_fast)
+        passed = not violations or (risk_score < 0.85 and (redact_pii or not fail_fast))
         action_taken = "pass"
         if not passed:
             action_taken = "blocked"
@@ -228,7 +201,7 @@ class GuardrailsBridge:
             return GuardValidationResult(
                 passed=True,
                 sanitized_text="",
-                engine="guardrails_ai" if self.is_ai_engine_active() else "hardened_native",
+                engine="hardened_native",
                 latency_ms=latency,
             )
 
@@ -252,7 +225,7 @@ class GuardrailsBridge:
                 self._total_outputs_sanitized += 1
 
         latency = (time.perf_counter() - start_time) * 1000.0
-        engine_name = "guardrails_ai" if self.is_ai_engine_active() else "hardened_native"
+        engine_name = "hardened_native"
 
         return GuardValidationResult(
             passed=True,  # Outputs are sanitized in-flight rather than dropping connection
@@ -270,7 +243,7 @@ class GuardrailsBridge:
         with self._stats_lock:
             return {
                 "guardrails_ai_installed": _GUARDRAILS_AI_AVAILABLE,
-                "active_engine": "guardrails_ai" if self.is_ai_engine_active() else "hardened_native",
+                "active_engine": "hardened_native",
                 "total_inputs_evaluated": self._total_inputs_evaluated,
                 "total_inputs_blocked": self._total_inputs_blocked,
                 "total_outputs_evaluated": self._total_outputs_evaluated,
@@ -285,5 +258,5 @@ def get_guardrails() -> GuardrailsBridge:
 
 
 def is_guardrails_available() -> bool:
-    """Check if Guardrails AI framework or bridge is available."""
-    return _GUARDRAILS_AI_AVAILABLE or True  # Bridge always provides native defense
+    """Report whether the native guardrails are available."""
+    return True

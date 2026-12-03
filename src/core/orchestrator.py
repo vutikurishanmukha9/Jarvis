@@ -12,13 +12,13 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 try:
     from deepagents import SubAgent, create_deep_agent
 except ImportError as exc:
-    _deep_agents_import_error = str(exc)
+    _deep_agents_import_error: str | None = str(exc)
     create_deep_agent = None  # type: ignore[assignment, misc]
     SubAgent = None  # type: ignore[assignment, misc]
 else:
@@ -46,7 +46,7 @@ from ..modules.outreach import get_outreach_tools
 from ..modules.vision import get_and_clear_annotated_images, get_vision_tools
 from ..tool_state import ToolState, tool_state_scope
 from ..tools.browser import get_browser_tools
-from ..tools.extract import get_extraction_tools
+from ..tools.extract import extraction_config_scope, get_extraction_tools
 from ..tools.pyexec import get_and_clear_figure_buffer, python_interpreter
 from ..tools.web import get_web_tools
 from .guardrails_bridge import GuardValidationResult, get_guardrails
@@ -133,10 +133,21 @@ class JarvisOrchestrator:
         self.tool_state = tool_state if tool_state is not None else ToolState()
 
         # Construct Agent Components
-        self.llm = self._init_llm()
-        self.tools = self._collect_tools()
-        self.subagents = self._build_subagents()
-        self.agent_graph = self._build_agent_graph()
+        self._http_client: Optional[httpx.Client] = None
+        try:
+            self.llm = self._init_llm()
+            self.tools = self._collect_tools()
+            self.subagents = self._build_subagents()
+            self.agent_graph = self._build_agent_graph()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Release the synchronous model client owned by this orchestrator."""
+        if self._http_client is not None:
+            self._http_client.close()
+            self._http_client = None
 
     @property
     def agent_executor(self) -> Any:
@@ -154,13 +165,14 @@ class JarvisOrchestrator:
 
     def _init_llm(self) -> ChatOpenAI:
         """Initialize the ChatOpenAI client with custom provider base URL if applicable."""
+        self._http_client = httpx.Client(event_hooks={"request": [_bound_model_request]})
         kwargs: Dict[str, Any] = {
             "model_name": self.model_name,
             "api_key": self.api_key,
             "temperature": self.temperature,
             "max_retries": 2,
             "timeout": 60,
-            "http_client": httpx.Client(event_hooks={"request": [_bound_model_request]}),
+            "http_client": self._http_client,
         }
         if self.base_url:
             kwargs["base_url"] = self.base_url
@@ -350,7 +362,7 @@ class JarvisOrchestrator:
         if create_tool_calling_agent is not None and ChatPromptTemplate is not None:
             prompt = ChatPromptTemplate.from_messages(
                 [
-                    ("system", system_prompt),
+                    SystemMessage(content=system_prompt),
                     MessagesPlaceholder(variable_name="chat_history"),
                     ("human", "{input}"),
                     MessagesPlaceholder(variable_name="agent_scratchpad"),
@@ -365,7 +377,10 @@ class JarvisOrchestrator:
 
     def run(self, user_input: str, chat_history: List[BaseMessage]) -> Dict[str, Any]:
         """Run the agent with the current session's tools and artifacts."""
-        with tool_state_scope(self.tool_state):
+        with (
+            tool_state_scope(self.tool_state),
+            extraction_config_scope(self.api_key, self.base_url, self.model_name),
+        ):
             return self._run(user_input, chat_history)
 
     def _run(self, user_input: str, chat_history: List[BaseMessage]) -> Dict[str, Any]:
@@ -398,7 +413,7 @@ class JarvisOrchestrator:
                 violation_summary = "\n".join(f"- {v}" for v in guard_in.violations)
                 return {
                     "output": (
-                        "🛡️ **Security Policy Enforcement (Guardrails AI)**\n\n"
+                        "🛡️ **Security Policy Enforcement**\n\n"
                         "Your request was intercepted because it triggered safety policies:\n"
                         f"{violation_summary}\n\n"
                         "Please adjust your request to comply with system security directives."
@@ -446,7 +461,10 @@ class JarvisOrchestrator:
 
                 response = self.agent_graph.invoke(
                     {"messages": messages},
-                    config={"callbacks": [tracer]},
+                    config={
+                        "callbacks": [tracer],
+                        "configurable": {"thread_id": self.session_id},
+                    },
                 )
 
                 # Extract final output from returned messages

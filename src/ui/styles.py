@@ -7,6 +7,9 @@ uploaders), tabular-figure typography for numeric readouts, and accessibility
 floor: visible focus rings and prefers-reduced-motion support throughout.
 """
 
+import re
+from html import escape
+
 APPLE_JARVIS_CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
@@ -861,7 +864,7 @@ def render_apple_header(persona_name: str = "JARVIS Supreme", mode: str = "Direc
                 ✦ J.A.R.V.I.S.
             </div>
             <div class="apple-header-sub">
-                Autonomous Multimodal Engine &bull; Persona: <span style="color:#0A84FF; font-weight:600;">{persona_name}</span> &bull; {mode}
+                Autonomous Multimodal Engine &bull; Persona: <span style="color:#0A84FF; font-weight:600;">{escape(persona_name)}</span> &bull; {escape(mode)}
             </div>
         </div>
         <div class="apple-status-pill {css_class}">
@@ -880,7 +883,9 @@ def render_glass_card(content_html: str, interactive: bool = False):
 
 def render_badge(text: str, tone: str = "blue"):
     """tone: blue | green | amber | red | purple"""
-    return f'<span class="apple-badge {tone}">{text}</span>'
+    if tone not in {"blue", "green", "amber", "red", "purple"}:
+        tone = "blue"
+    return f'<span class="apple-badge {tone}">{escape(text)}</span>'
 
 
 def render_typing_indicator():
@@ -892,10 +897,15 @@ def render_skeleton(width: str = "100%", height: str = "18px", rounded: bool = T
     """A shimmering placeholder block for content that's still loading.
     Use several in a row to mock up a card's layout before real data arrives.
     """
+    length = r"\d+(?:\.\d+)?(?:px|rem|em|%)"
+    width = width if re.fullmatch(length, width) else "100%"
+    height = height if re.fullmatch(length, height) else "18px"
     radius = "var(--r-sm)" if rounded else "0"
     return f'<div class="apple-skeleton" style="width:{width}; height:{height}; border-radius:{radius}; margin-bottom:6px;"></div>'
 
 
 def render_gradient_heading(text: str, tag: str = "h2"):
     """Renders text with the apple-gradient-text treatment inside a heading tag."""
-    return f'<{tag} class="apple-gradient-text">{text}</{tag}>'
+    if tag not in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+        tag = "h2"
+    return f'<{tag} class="apple-gradient-text">{escape(text)}</{tag}>'

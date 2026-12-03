@@ -2,8 +2,9 @@ import logging
 import os
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -88,22 +89,36 @@ app.include_router(analyze_router)
 
 # -------------------- REACT FRONTEND (Production) --------------------
 # Serve the React build in production (after `npm run build`)
-react_dist_dir = str(FRONTEND_DIR / "dist")
-if os.path.isdir(react_dist_dir):
+react_dist_dir = (FRONTEND_DIR / "dist").resolve()
+
+
+def _frontend_file(root: Path, requested: str) -> Path:
+    try:
+        target = (root / requested).resolve()
+        if not target.is_relative_to(root):
+            raise HTTPException(status_code=404)
+        if target.is_file():
+            return target
+        index = (root / "index.html").resolve()
+        if index.is_relative_to(root) and index.is_file():
+            return index
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=404) from exc
+    raise HTTPException(status_code=404)
+
+
+if react_dist_dir.is_dir():
     # Serve static assets (JS, CSS, images)
-    app.mount("/assets", StaticFiles(directory=os.path.join(react_dist_dir, "assets")), name="assets")
+    assets_dir = (react_dist_dir / "assets").resolve()
+    if assets_dir.is_relative_to(react_dist_dir) and assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
     logger.info(f"React production build mounted from: {react_dist_dir}")
 
     # SPA fallback: serve index.html for all non-API routes
     @app.get("/{full_path:path}")
     async def serve_react_app(full_path: str):
         """Serve the React SPA for any non-API route"""
-        # Check if the requested file exists in dist
-        file_path = os.path.join(react_dist_dir, full_path)
-        if full_path and os.path.isfile(file_path):
-            return FileResponse(file_path)
-        # Otherwise serve index.html (SPA routing)
-        return FileResponse(os.path.join(react_dist_dir, "index.html"))
+        return FileResponse(_frontend_file(react_dist_dir, full_path))
 else:
     logger.info("No React build found. Run 'cd frontend && npm run build' for production deployment.")
     logger.info("In development, start the React dev server: 'cd frontend && npm run dev'")

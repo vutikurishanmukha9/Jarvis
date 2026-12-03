@@ -5,6 +5,7 @@ Handles keyword extraction with N-gram support, TF-IDF weighting,
 keyword overlap calculation, and sentence splitting.
 """
 
+import math
 import re
 from collections import Counter
 from typing import Dict, List, Set
@@ -675,18 +676,15 @@ def extract_keywords(text: str, min_length: int = 3, use_ngrams: bool = True) ->
     """
     Extract meaningful keywords from text with N-gram support.
     """
-    # Clean text: keep letters, digits, +, #, /
-    text_clean = re.sub(r"[^a-zA-Z0-9\s+#/]", " ", text.lower())
-
-    words = text_clean.split()
-
-    # Filter single words
-    single_keywords = []
-    for word in words:
-        # Strip trailing/leading junk, skip too-short / stop / numeric
-        word = word.strip(".")
-        if len(word) >= min_length and word not in STOP_WORDS and not word.isdigit() and re.search(r"[a-zA-Z]", word):
-            single_keywords.append(word)
+    words = re.findall(r"\.?[a-z0-9]+(?:[./-][a-z0-9]+)*(?:[+#]+)?", text.lower())
+    short_tech_terms = {"r", "go", "c", "c#", "s3", "ai", "ml", "ui", "ux", "ci", "cd"}
+    single_keywords = [
+        word
+        for word in words
+        if (len(word) >= min_length or word in short_tech_terms)
+        and (word in short_tech_terms or word not in STOP_WORDS)
+        and re.search(r"[a-z]", word)
+    ]
 
     keywords = single_keywords.copy()
 
@@ -705,20 +703,24 @@ def extract_keywords(text: str, min_length: int = 3, use_ngrams: bool = True) ->
     return keywords
 
 
-def calculate_tfidf_weights(keywords: List[str], corpus_keywords: List[str] = None) -> Dict[str, float]:
+def calculate_tfidf_weights(keywords: List[str], corpus_keywords: List[str] | None = None) -> Dict[str, float]:
     """
     Calculate TF-IDF-like weights for keywords.
     Higher weight = more important/rare term.
     """
-    tf = Counter(keywords)
+    tf = Counter(keyword.lower() for keyword in keywords)
     total_terms = len(keywords)
+    corpus = corpus_keywords or []
+    corpus_frequency = Counter(word.lower() for word in corpus)
 
     weights = {}
     for keyword, count in tf.items():
         base_weight = count / total_terms if total_terms > 0 else 0
         keyword_lower = keyword.lower()
+        if corpus_frequency:
+            base_weight *= 1 + math.log((len(corpus) + 1) / (corpus_frequency[keyword_lower] + 1))
 
-        if keyword_lower in TECHNICAL_TERMS or any(t in keyword_lower for t in TECHNICAL_TERMS if len(t) > 3):
+        if keyword_lower in TECHNICAL_TERMS:
             weights[keyword] = base_weight * 3.0
         elif len(keyword.split()) >= 2:
             weights[keyword] = base_weight * 2.0
@@ -747,18 +749,11 @@ def calculate_keyword_overlap(resume_keywords: List[str], jd_keywords: List[str]
     matched_weight = 0.0
     total_weight = 0.0
 
-    for keyword in jd_keywords:
-        keyword_lower = keyword.lower()
-        weight = jd_weights.get(keyword, 0.1)
+    resume_words = {word for phrase in resume_set for word in phrase.split()}
+    for keyword, weight in jd_weights.items():
         total_weight += weight
-
-        if keyword_lower in resume_set:
+        if _keyword_matches(keyword.lower(), resume_set, resume_words):
             matched_weight += weight
-        else:
-            for resume_kw in resume_set:
-                if keyword_lower in resume_kw or resume_kw in keyword_lower:
-                    matched_weight += weight * 0.7
-                    break
 
     if total_weight == 0:
         return 0.0
@@ -773,6 +768,18 @@ def split_into_sentences(text: str) -> List[str]:
     return [s.strip() for s in sentences if len(s.strip()) > 20]
 
 
+def _keyword_matches(keyword: str, terms: set[str], words: set[str]) -> bool:
+    if keyword in terms:
+        return True
+    parts = keyword.split()
+    if len(parts) > 1:
+        return all(part in words for part in parts)
+    if len(keyword) > 3:
+        singular = keyword[:-1] if keyword.endswith("s") else keyword
+        return singular in terms or f"{singular}s" in terms
+    return False
+
+
 def get_missing_keywords(resume_keywords: List[str], jd_keywords: List[str]) -> Dict[str, List[str]]:
     """
     Identify keywords present in JD but missing from resume.
@@ -784,33 +791,7 @@ def get_missing_keywords(resume_keywords: List[str], jd_keywords: List[str]) -> 
 
     resume_set = set(kw.lower() for kw in resume_keywords)
 
-    # Also build a flat set of individual words from all resume keywords
-    # This helps match multi-word JD phrases when the resume has the
-    # individual words (e.g. JD: "microservices architecture" vs resume
-    # having "microservices" and "architecture" separately)
-    resume_words = set()
-    for kw in resume_set:
-        for word in kw.split():
-            if len(word) >= 3:
-                resume_words.add(word)
-
-    def _is_matched(kw_lower: str) -> bool:
-        """Check if a keyword is present in the resume via multiple strategies."""
-        # Exact match
-        if kw_lower in resume_set:
-            return True
-        # Substring match (e.g. "sql" in "postgresql")
-        if any(kw_lower in rkw or rkw in kw_lower for rkw in resume_set):
-            return True
-        # For multi-word phrases: check if ALL words exist in resume
-        words = kw_lower.split()
-        if len(words) >= 2 and all(w in resume_words for w in words if len(w) >= 3):
-            return True
-        # Stem match: "llms" matches "llm"
-        stem = kw_lower.rstrip("s")
-        if stem != kw_lower and (stem in resume_set or any(stem in rkw for rkw in resume_set)):
-            return True
-        return False
+    resume_words = {word for phrase in resume_set for word in phrase.split()}
 
     # Deduplicate and find truly missing keywords
     seen: set[str] = set()
@@ -820,7 +801,7 @@ def get_missing_keywords(resume_keywords: List[str], jd_keywords: List[str]) -> 
         if kw_lower in seen:
             continue
         seen.add(kw_lower)
-        if not _is_matched(kw_lower):
+        if not _keyword_matches(kw_lower, resume_set, resume_words):
             missing.append(keyword)
 
     if not missing:

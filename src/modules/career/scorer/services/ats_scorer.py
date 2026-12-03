@@ -6,7 +6,6 @@ context-aware suggestion generation. All constants live in
 ats_constants.py; all helper/detection functions live in ats_helpers.py.
 """
 
-import re
 from typing import Any, Dict, List
 
 from src.modules.career.scorer.services.ats_constants import (
@@ -43,7 +42,7 @@ def generate_suggestions(
     skill_score: int = 0,
     title_score: int = 0,
     education_score: int = 0,
-    matched_skills: Dict[str, List[str]] = None,
+    matched_skills: Dict[str, List[str]] | None = None,
 ) -> List[str]:
     """
     Generate dynamic, context-aware improvement suggestions.
@@ -152,7 +151,7 @@ class ATSScorer:
     ATS Score Calculator with configurable weights and dual analysis modes.
     """
 
-    def __init__(self, mode: str = "deep", weights: Dict[str, float] = None):
+    def __init__(self, mode: str = "deep", weights: Dict[str, float] | None = None):
         """
         Initialize ATS Scorer.
 
@@ -167,8 +166,8 @@ class ATSScorer:
         self,
         resume_skills: List[str],
         jd_keywords: Dict[str, List[str]],
-        semantic_similarity: float = None,
-        sections: Dict[str, str] = None,
+        semantic_similarity: float | None = None,
+        sections: Dict[str, str] | None = None,
     ) -> Dict[str, Any]:
         """Calculate skill match score with field-weighting.
 
@@ -177,8 +176,8 @@ class ATSScorer:
         """
         resume_skills_lower = [s.lower() for s in resume_skills]
 
-        matched = {"required": [], "preferred": [], "standard": []}
-        missing = {"critical": [], "important": [], "optional": []}
+        matched: Dict[str, List[str]] = {"required": [], "preferred": [], "standard": []}
+        missing: Dict[str, List[str]] = {"critical": [], "important": [], "optional": []}
         field_weights_sum = 0.0
         field_weights_max = 0.0
 
@@ -299,7 +298,7 @@ class ATSScorer:
 
         return {"score": score, "count": count, "achievements": achievements[:5]}
 
-    def calculate_education_score(self, resume_education: Dict, required_level: str = None) -> Dict[str, Any]:
+    def calculate_education_score(self, resume_education: Dict, required_level: str | None = None) -> Dict[str, Any]:
         """Calculate education score."""
         level = resume_education.get("highest_level", "unknown")
         level_score = resume_education.get("level_score", 0)
@@ -323,10 +322,10 @@ class ATSScorer:
         jd_text: str,
         jd_title: str = "",
         required_years: int = 0,
-        required_education: str = None,
-        resume_skills: List[str] = None,
-        jd_keywords: List[str] = None,
-        semantic_similarity: float = None,
+        required_education: str | None = None,
+        resume_skills: List[str] | None = None,
+        jd_keywords: List[str] | None = None,
+        semantic_similarity: float | None = None,
     ) -> Dict[str, Any]:
         """
         Calculate comprehensive ATS score.
@@ -344,8 +343,16 @@ class ATSScorer:
         Returns:
             Comprehensive score breakdown with suggestions
         """
+        from ..utils.keyword_extractor import extract_keywords
+        from ..utils.skill_extractor import extract_skills, get_all_skills_flat
+
         if self.mode == "quick":
             return self._quick_scan(resume_text, jd_text, resume_skills, jd_keywords)
+
+        if resume_skills is None:
+            resume_skills = sorted(get_all_skills_flat(extract_skills(resume_text)))
+        if jd_keywords is None:
+            jd_keywords = extract_keywords(jd_text)
 
         return self._deep_analysis(
             resume_text,
@@ -359,19 +366,24 @@ class ATSScorer:
         )
 
     def _quick_scan(
-        self, resume_text: str, jd_text: str, resume_skills: List[str] = None, jd_keywords: List[str] = None
+        self,
+        resume_text: str,
+        jd_text: str,
+        resume_skills: List[str] | None = None,
+        jd_keywords: List[str] | None = None,
     ) -> Dict[str, Any]:
         """Quick keyword-matching scan."""
-        if not resume_skills:
-            resume_skills = re.findall(r"\b\w+\b", resume_text.lower())
-        if not jd_keywords:
-            jd_keywords = re.findall(r"\b\w+\b", jd_text.lower())
+        from ..utils.keyword_extractor import extract_keywords
 
-        resume_set = set(resume_skills)
-        jd_set = set(jd_keywords)
+        if resume_skills is None:
+            resume_skills = extract_keywords(resume_text)
+        if jd_keywords is None:
+            jd_keywords = extract_keywords(jd_text)
 
-        matched = list(resume_set & jd_set)
-        missing = list(jd_set - resume_set)
+        resume_set = {skill.casefold() for skill in resume_skills}
+        jd_set = {keyword.casefold() for keyword in jd_keywords}
+        matched = sorted(resume_set & jd_set)
+        missing = sorted(jd_set - resume_set)
 
         match_ratio = len(matched) / max(len(jd_set), 1)
         score = int(match_ratio * 100)
@@ -391,10 +403,10 @@ class ATSScorer:
         jd_text: str,
         jd_title: str,
         required_years: int,
-        required_education: str,
+        required_education: str | None,
         resume_skills: List[str],
         jd_keywords: List[str],
-        semantic_similarity: float,
+        semantic_similarity: float | None,
     ) -> Dict[str, Any]:
         """Full deep analysis with all sub-scores."""
 

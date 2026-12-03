@@ -5,8 +5,10 @@ Model Manager - Centralized ML model loading and management
 import hashlib
 import logging
 import os
+import tempfile
 import threading
 import traceback
+from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
 import faiss
@@ -31,7 +33,7 @@ MODEL_ARTIFACT_SHA256 = {
 }
 
 
-def _verify_model_artifact(path: str) -> None:
+def _verify_model_artifact(path: str | Path) -> None:
     """Require exact release checksums before deserializing legacy model files."""
     artifact_name = os.path.basename(path)
     expected = MODEL_ARTIFACT_SHA256.get(artifact_name)
@@ -56,7 +58,8 @@ def _verify_model_artifact(path: str) -> None:
 class ModelManager:
     """Centralized model management with FAISS ANN indexing and safe tensor serialization"""
 
-    _instance = None
+    _instance: Optional["ModelManager"] = None
+    _initialized: bool
     _lock = threading.Lock()
 
     def __new__(cls):
@@ -68,20 +71,25 @@ class ModelManager:
         return cls._instance
 
     def __init__(self):
-        if self._initialized:
-            return
+        with self._lock:
+            if self._initialized:
+                return
 
-        self.resume_classifier = None
-        self.salary_model = None
-        self.job_df = None
-        self.embed_model = None
-        self.job_embeddings = None
-        self.faiss_index: Optional[faiss.IndexFlatIP] = None
-        self._models_loaded = False
-        self._initialized = True
+            self.resume_classifier = None
+            self.salary_model = None
+            self.job_df = None
+            self.embed_model = None
+            self.job_embeddings = None
+            self.faiss_index: Optional[faiss.IndexFlatIP] = None
+            self._models_loaded = False
+            self._initialized = True
 
     def load_models(self):
         """Load all ML models with comprehensive error handling"""
+        with self._lock:
+            self._load_models()
+
+    def _load_models(self):
         if self._models_loaded:
             logger.info("Models already loaded, skipping...")
             return
@@ -142,6 +150,11 @@ class ModelManager:
         """Precompute embeddings for job descriptions with validation"""
         import torch
 
+        job_df = self.job_df
+        embedding_model = self.embed_model
+        if job_df is None or embedding_model is None:
+            raise RuntimeError("Load the job dataset and embedding model first.")
+
         try:
             # Try to load cached embeddings safely using PyTorch weights_only=True
             if os.path.exists(EMBEDDING_CACHE_FILE):
@@ -149,7 +162,7 @@ class ModelManager:
                     self.job_embeddings = torch.load(EMBEDDING_CACHE_FILE, map_location="cpu", weights_only=True)
 
                     # Validate cache matches current dataset
-                    if len(self.job_embeddings) == len(self.job_df):
+                    if len(self.job_embeddings) == len(job_df):
                         logger.info("Loaded cached job embeddings via safe torch.load")
                         self._build_faiss_index()
                         return
@@ -159,19 +172,28 @@ class ModelManager:
                     logger.warning(f"Cache load failed: {e}, recomputing embeddings...")
 
             # Compute new embeddings
-            job_descriptions = self.job_df["Job Description"].fillna("").tolist()
+            job_descriptions = job_df["Job Description"].fillna("").tolist()
 
             if not job_descriptions:
                 raise ValueError("No job descriptions found in dataset")
 
             logger.info(f"Computing embeddings for {len(job_descriptions)} job descriptions...")
-            self.job_embeddings = self.embed_model.encode(
+            self.job_embeddings = embedding_model.encode(
                 job_descriptions, convert_to_tensor=True, show_progress_bar=True, batch_size=32
             )
 
             # Cache the embeddings safely using PyTorch
-            torch.save(self.job_embeddings, EMBEDDING_CACHE_FILE)
-            logger.info("Job embeddings computed and cached via torch.save")
+            try:
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(EMBEDDING_CACHE_FILE), delete=False) as cache:
+                    temporary_path = cache.name
+                try:
+                    torch.save(self.job_embeddings, temporary_path)
+                    os.replace(temporary_path, EMBEDDING_CACHE_FILE)
+                finally:
+                    if os.path.exists(temporary_path):
+                        os.unlink(temporary_path)
+            except OSError as exc:
+                logger.warning("Could not cache job embeddings: %s", exc)
 
             # Build in-memory FAISS ANN index
             self._build_faiss_index()
@@ -216,7 +238,8 @@ class ModelManager:
         if self.faiss_index is None:
             self._build_faiss_index()
 
-        if self.faiss_index is None:
+        job_df = self.job_df
+        if self.faiss_index is None or job_df is None:
             return []
 
         if isinstance(query_embedding, torch.Tensor):
@@ -232,9 +255,9 @@ class ModelManager:
 
         matches = []
         for dist, idx in zip(distances[0], indices[0], strict=True):
-            if idx < 0 or idx >= len(self.job_df):
+            if idx < 0 or idx >= len(job_df):
                 continue
-            job_title = self.job_df.iloc[idx]["Job Title"]
+            job_title = job_df.iloc[idx]["Job Title"]
             matches.append((job_title, float(dist), int(idx)))
 
         return matches

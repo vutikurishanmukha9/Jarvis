@@ -38,3 +38,21 @@ def test_cli_workspace_clean():
     result = runner.invoke(cli, ["workspace", "--clean"])
     assert result.exit_code == 0
     assert "Cleaned" in result.output
+
+
+def test_cli_ats_displays_compensation_from_career_result(tmp_path, monkeypatch):
+    from src.modules.career import career_bridge
+
+    resume = tmp_path / "resume.txt"
+    resume.write_text("Software engineer with experience in Python, SQL, and Django.", encoding="utf-8")
+    description = tmp_path / "description.txt"
+    description.write_text("Seeking a Python engineer familiar with SQL.", encoding="utf-8")
+    monkeypatch.setattr(
+        career_bridge, "analyze_resume", lambda _: ("Software Engineer", [], 2_000_000, {"features": {}})
+    )
+
+    result = CliRunner().invoke(cli, ["ats", str(resume), str(description)], terminal_width=120)
+
+    assert result.exit_code == 0, result.output
+    assert "1,700,000" in result.output
+    assert "2,300,000" in result.output

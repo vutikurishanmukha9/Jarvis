@@ -7,7 +7,6 @@ from ...yolo_compat import get_yolo_class
 from .interfaces import VisionService
 
 logger = logging.getLogger(__name__)
-YOLO = get_yolo_class()
 
 
 class LocalYoloService(VisionService):
@@ -21,7 +20,7 @@ class LocalYoloService(VisionService):
     def _load_model(self):
         try:
             logger.info(f"Loading YOLO model from {self.model_path}")
-            self.model = YOLO(self.model_path)
+            self.model = get_yolo_class()(self.model_path)
             logger.info("YOLO model loaded successfully")
         except Exception as e:
             logger.error(f"Failed to load YOLO model: {str(e)}")

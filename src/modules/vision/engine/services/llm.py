@@ -27,8 +27,6 @@ class LocalBlipService(LLMService):
         else:
             self.device = device
 
-        self.processor = None
-        self.model = None
         self._load_model()
 
     def _load_model(self):
@@ -48,7 +46,8 @@ class LocalBlipService(LLMService):
         try:
             inputs = self.processor(image, text=prompt, return_tensors="pt").to(self.device)
 
-            out = self.model.generate(**inputs, max_length=50, num_beams=5, early_stopping=True)
+            with torch.inference_mode():
+                out = self.model.generate(**inputs, max_new_tokens=50, num_beams=5, early_stopping=True)
 
             caption = self.processor.decode(out[0], skip_special_tokens=True)
             return caption
@@ -66,11 +65,12 @@ class LocalBlipService(LLMService):
         try:
             # Simple VQA implementation using conditional generation
             # We feed the image and the question as text
-            text_input = f"Question: {question} Answer:"
+            text_input = f"{context[:1000]} Question: {question} Answer:".strip()
 
             inputs = self.processor(image, text=text_input, return_tensors="pt").to(self.device)
 
-            out = self.model.generate(**inputs, max_length=50, num_beams=5, early_stopping=True)
+            with torch.inference_mode():
+                out = self.model.generate(**inputs, max_new_tokens=50, num_beams=5, early_stopping=True)
 
             answer = self.processor.decode(out[0], skip_special_tokens=True)
             return answer
@@ -84,7 +84,8 @@ class LocalBlipService(LLMService):
             text = [prompt] * len(images) if prompt else None
             inputs = self.processor(images=images, text=text, return_tensors="pt", padding=True).to(self.device)
 
-            out = self.model.generate(**inputs, max_length=50, num_beams=5, early_stopping=True)
+            with torch.inference_mode():
+                out = self.model.generate(**inputs, max_new_tokens=50, num_beams=5, early_stopping=True)
 
             captions = self.processor.batch_decode(out, skip_special_tokens=True)
             return captions
@@ -96,11 +97,17 @@ class LocalBlipService(LLMService):
         self, images: List[Image.Image], questions: List[str], contexts: Optional[List[str]] = None
     ) -> List[str]:
         try:
-            text_inputs = [f"Question: {q} Answer:" for q in questions]
+            text_inputs = [
+                f"{context[:1000]} Question: {question} Answer:".strip()
+                for question, context in zip(
+                    questions, contexts if contexts is not None else [""] * len(questions), strict=True
+                )
+            ]
 
             inputs = self.processor(images=images, text=text_inputs, return_tensors="pt", padding=True).to(self.device)
 
-            out = self.model.generate(**inputs, max_length=50, num_beams=5, early_stopping=True)
+            with torch.inference_mode():
+                out = self.model.generate(**inputs, max_new_tokens=50, num_beams=5, early_stopping=True)
 
             answers = self.processor.batch_decode(out, skip_special_tokens=True)
             return answers
@@ -130,8 +137,6 @@ class LlaVAService(LLMService):
             self.device = device
 
         self.load_in_4bit = load_in_4bit and self.device == "cuda"
-        self.processor = None
-        self.model = None
         self._load_model()
 
     def _load_model(self):
@@ -192,7 +197,10 @@ class LlaVAService(LLMService):
             inputs = self.processor(text=full_prompt, images=image, return_tensors="pt").to(self.model.device)
 
             # Generate
-            generate_ids = self.model.generate(**inputs, max_new_tokens=200, do_sample=True, temperature=0.7, top_p=0.9)
+            with torch.inference_mode():
+                generate_ids = self.model.generate(
+                    **inputs, max_new_tokens=200, do_sample=True, temperature=0.7, top_p=0.9
+                )
 
             # Decode output
             output = self.processor.batch_decode(
@@ -237,7 +245,10 @@ class LlaVAService(LLMService):
                 self.model.device
             )
 
-            generate_ids = self.model.generate(**inputs, max_new_tokens=200, do_sample=True, temperature=0.7, top_p=0.9)
+            with torch.inference_mode():
+                generate_ids = self.model.generate(
+                    **inputs, max_new_tokens=200, do_sample=True, temperature=0.7, top_p=0.9
+                )
 
             # Batch decode
             outputs = self.processor.batch_decode(

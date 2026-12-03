@@ -12,6 +12,8 @@ import os
 import subprocess
 import threading
 import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -31,20 +33,23 @@ class WakeWordListener:
         self.on_directive_captured = on_directive_captured
         self._is_running = False
         self._thread: Optional[threading.Thread] = None
+        self._process: Optional[subprocess.Popen[str]] = None
+        self._dictation_process: Optional[subprocess.Popen[str]] = None
+        self._process_lock = threading.Lock()
 
     def is_listening(self) -> bool:
         """Return whether ambient listening is currently active."""
-        return self._is_running and self._thread is not None and self._thread.is_alive()
+        with self._process_lock:
+            return self._is_running and self._thread is not None and self._thread.is_alive()
 
     def start(self) -> bool:
         """Start ambient wake-word listening in a background daemon thread."""
-        if self.is_listening():
-            logger.info("WakeWordListener is already running.")
-            return True
-
-        self._is_running = True
-        self._thread = threading.Thread(target=self._ambient_listen_loop, daemon=True, name="JarvisWakeWordThread")
-        self._thread.start()
+        with self._process_lock:
+            if self._thread and self._thread.is_alive():
+                return self._is_running
+            self._is_running = True
+            self._thread = threading.Thread(target=self._ambient_listen_loop, daemon=True, name="JarvisWakeWordThread")
+            self._thread.start()
         logger.info("WakeWordListener started (keyword: '%s').", self.wake_phrase)
         return True
 
@@ -56,10 +61,18 @@ class WakeWordListener:
 
     def stop(self) -> None:
         """Stop ambient listening."""
-        self._is_running = False
-        if self._thread:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        with self._process_lock:
+            self._is_running = False
+            thread = self._thread
+            for process in (self._process, self._dictation_process):
+                if process is not None:
+                    with suppress(OSError):
+                        process.terminate()
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+            with self._process_lock:
+                if self._thread is thread and not thread.is_alive():
+                    self._thread = None
         logger.info("WakeWordListener stopped.")
 
     def stop_listening(self) -> None:
@@ -80,39 +93,49 @@ class WakeWordListener:
 
     def _run_windows_sapi_listener(self) -> None:
         """Uses Windows SAPI speech recognition to spot wake phrase."""
-        ps_script = f"""
+        ps_script = """
 Add-Type -AssemblyName System.Speech
 $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine
 $engine.SetInputToDefaultAudioDevice()
 $grammar = New-Object System.Speech.Recognition.Choices
-$grammar.Add(@("{self.wake_phrase}", "hey {self.wake_phrase}", "jarvis", "hey jarvis"))
+$phrase = $env:JARVIS_WAKE_PHRASE
+$grammar.Add([string[]]@($phrase, "hey $phrase", "jarvis", "hey jarvis"))
 $gb = New-Object System.Speech.Recognition.GrammarBuilder($grammar)
 $g = New-Object System.Speech.Recognition.Grammar($gb)
 $engine.LoadGrammar($g)
 
-while ($true) {{
-    $result = $engine.Recognize(3000)
-    if ($result -ne $null -and $result.Confidence -gt 0.6) {{
+while ($true) {
+    $result = $engine.Recognize([TimeSpan]::FromSeconds(3))
+    if ($result -ne $null -and $result.Confidence -gt 0.6) {
         [Console]::WriteLine("WAKE:" + $result.Text)
-    }}
-}}
+    }
+}
 """
-        cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script]
+        powershell = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+        cmd = [str(powershell), "-NoProfile", "-NonInteractive", "-Command", ps_script]
         proc = None
         try:
-            proc = subprocess.Popen(
+            # The PowerShell source is fixed and the keyword is read as an environment value.
+            proc = subprocess.Popen(  # nosec B603
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
+                env={**os.environ, "JARVIS_WAKE_PHRASE": self.wake_phrase},
             )
+            with self._process_lock:
+                self._process = proc
+                if not self._is_running:
+                    proc.terminate()
 
             while self._is_running and proc.poll() is None:
                 line = proc.stdout.readline() if proc.stdout else ""
                 if not line:
-                    continue
+                    break
 
                 line = line.strip()
                 if line.startswith("WAKE:"):
@@ -123,18 +146,24 @@ while ($true) {{
                         self.on_wake_detected(detected)
 
                     # Trigger listening for full directive
-                    directive = self.capture_directive()
-                    if directive and self.on_directive_captured:
+                    directive = self.capture_directive() if self._is_running else ""
+                    if self._is_running and directive and self.on_directive_captured:
                         self.on_directive_captured(directive)
 
         except Exception as e:
             logger.debug("SAPI listener stopped: %s", e)
         finally:
-            if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            if proc is not None:
+                with suppress(OSError):
+                    if proc.poll() is None:
+                        proc.kill()
+                with suppress(OSError):
+                    proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                with self._process_lock:
+                    if self._process is proc:
+                        self._process = None
 
     def capture_directive(self, duration_seconds: int = 5) -> str:
         """
@@ -143,26 +172,50 @@ while ($true) {{
         """
         logger.info("Capturing directive for %ds...", duration_seconds)
         # Windows voice recording via sound recording or audio stream
-        ps_record = f"""
-$soundRecorder = New-Object -ComObject WScript.Shell
+        if os.name != "nt":
+            return ""
+        duration_seconds = max(1, min(60, int(duration_seconds)))
+        powershell = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+        ps_record = """
 Add-Type -AssemblyName System.Speech
 $recognizer = New-Object System.Speech.Recognition.SpeechRecognitionEngine
 $recognizer.SetInputToDefaultAudioDevice()
 $grammar = New-Object System.Speech.Recognition.DictationGrammar
 $recognizer.LoadGrammar($grammar)
-$result = $recognizer.Recognize([TimeSpan]::FromSeconds({duration_seconds}))
-if ($result -ne $null) {{
+$result = $recognizer.Recognize([TimeSpan]::FromSeconds([int]$env:JARVIS_DICTATION_SECONDS))
+if ($result -ne $null) {
     [Console]::WriteLine($result.Text)
-}}
+}
 """
         try:
-            res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_record],
-                capture_output=True,
+            # The PowerShell source is fixed and reads only a bounded integer from the environment.
+            with subprocess.Popen(  # nosec B603
+                [str(powershell), "-NoProfile", "-NonInteractive", "-Command", ps_record],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
                 text=True,
-                timeout=duration_seconds + 3,
-            )
-            text = res.stdout.strip()
+                env={**os.environ, "JARVIS_DICTATION_SECONDS": str(duration_seconds)},
+            ) as process:
+                try:
+                    with self._process_lock:
+                        if threading.current_thread() is self._thread and not self._is_running:
+                            process.terminate()
+                            return ""
+                        self._dictation_process = process
+                    stdout, _ = process.communicate(timeout=duration_seconds + 3)
+                    text = stdout.strip() if process.returncode == 0 else ""
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        process.kill()
+                    process.communicate()
+                    return ""
+                finally:
+                    with self._process_lock:
+                        if self._dictation_process is process:
+                            self._dictation_process = None
             if text:
                 logger.info("Captured directive: '%s'", text)
                 return text

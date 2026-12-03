@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import yaml
+
 from ..execution_context import private_data_file
 
 logger = logging.getLogger(__name__)
@@ -72,13 +74,18 @@ class SkillLearner:
         summary = plan.get("goal_summary", goal)
 
         # Construct agentskills.io YAML frontmatter + Markdown
+        frontmatter = yaml.safe_dump(
+            {
+                "name": slug,
+                "description": str(summary)[:120],
+                "tools": tools_used,
+                "version": "1.0.0",
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            sort_keys=False,
+        )
         skill_content = f"""---
-name: {slug}
-description: {summary[:120]}
-tools: {tools_used}
-version: 1.0.0
-created_at: {time.strftime("%Y-%m-%d %H:%M:%S")}
----
+{frontmatter}---
 
 # {goal}
 
@@ -135,7 +142,8 @@ Automated procedure synthesized from a successful J.A.R.V.I.S. autonomous execut
         skills = self.get_registered_skills()
         clean_goal = goal.lower()
         for name, meta in skills.items():
-            if name.replace("-", " ") in clean_goal or meta.get("goal", "").lower() in clean_goal:
+            saved_goal = str(meta.get("goal") or "").strip().lower()
+            if name.replace("-", " ") in clean_goal or (saved_goal and saved_goal in clean_goal):
                 return meta
         return None
 

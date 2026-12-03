@@ -60,7 +60,7 @@ def extract_experience_duration(text: str) -> Dict[str, Any]:
 
     total_years = extract_years_of_experience(text)
 
-    result = {"total_years": total_years, "skill_years": {}, "date_ranges": []}
+    result: Dict[str, Any] = {"total_years": total_years, "skill_years": {}, "date_ranges": []}
 
     # Supplement with skill-specific experience patterns
     skill_year_patterns = [
@@ -93,7 +93,7 @@ def detect_education_level(text: str) -> Dict[str, Any]:
     """
     text_lower = normalize_text(text)
 
-    result = {"highest_level": "unknown", "level_score": 0, "degrees_found": []}
+    result: Dict[str, Any] = {"highest_level": "unknown", "level_score": 0, "degrees_found": []}
 
     # Check for false positives first
     has_false_positive = {}
@@ -109,7 +109,7 @@ def detect_education_level(text: str) -> Dict[str, Any]:
                 # Verify it's not a false positive
                 is_false = False
                 for fp in has_false_positive:
-                    if keyword.rstrip("'s").rstrip(" of").rstrip(" in") in fp:
+                    if keyword.removesuffix("'s").removesuffix(" of").removesuffix(" in") in fp:
                         is_false = True
                         break
 
@@ -130,7 +130,7 @@ def detect_seniority_level(text: str) -> Dict[str, Any]:
     """Detect seniority level from resume text."""
     text_lower = normalize_text(text)
 
-    result = {"level": "unknown", "level_score": 0, "indicators_found": []}
+    result: Dict[str, Any] = {"level": "unknown", "level_score": 0, "indicators_found": []}
 
     level_scores = {"lead": 4, "senior": 3, "mid": 2, "entry": 1}
 
@@ -157,31 +157,28 @@ def detect_resume_sections(text: str) -> Dict[str, str]:
     text_lower = text.lower()
 
     # Find all potential section headers and their positions
-    header_positions = []
+    header_positions: list[tuple[int, int, str]] = []
 
     for section_type, headers in SECTION_HEADERS.items():
         for header in headers:
             pattern = rf"(?:^|\n)\s*({re.escape(header)})\s*[:\n]"
             matches = list(re.finditer(pattern, text_lower, re.IGNORECASE))
             for match in matches:
-                header_positions.append(
-                    {"type": section_type, "header": header, "start": match.end(), "header_start": match.start()}
-                )
+                header_positions.append((match.end(), match.start(), section_type))
 
     # Sort by position
-    header_positions.sort(key=lambda x: x["start"])
+    header_positions.sort()
 
     # Extract content between headers
-    for i, hp in enumerate(header_positions):
-        start = hp["start"]
+    for i, (start, _, section_type) in enumerate(header_positions):
         if i + 1 < len(header_positions):
-            end = header_positions[i + 1]["header_start"]
+            end = header_positions[i + 1][1]
         else:
             end = len(text)
 
         content = text[start:end].strip()
-        if content and hp["type"] not in sections:
-            sections[hp["type"]] = content
+        if content and section_type not in sections:
+            sections[section_type] = content
 
     return sections
 
@@ -255,7 +252,7 @@ def classify_jd_keywords(jd_text: str, all_keywords: List[str]) -> Dict[str, Lis
     """
     jd_lower = jd_text.lower()
 
-    result = {"required": [], "preferred": [], "standard": []}
+    result: Dict[str, List[str]] = {"required": [], "preferred": [], "standard": []}
 
     sentences = re.split(r"[.•\n]", jd_lower)
 
@@ -303,7 +300,7 @@ def match_job_title(resume_text: str, jd_title: str) -> Dict[str, Any]:
     resume_lower = normalize_text(resume_text)
     jd_lower = normalize_text(jd_title)
 
-    result = {"score": 0, "matched_category": None, "resume_titles": [], "jd_category": None}
+    result: Dict[str, Any] = {"score": 0, "matched_category": None, "resume_titles": [], "jd_category": None}
 
     # Find JD title category
     for category, titles in TITLE_ONTOLOGY.items():
@@ -338,7 +335,7 @@ def match_job_title(resume_text: str, jd_title: str) -> Dict[str, Any]:
 
 def calculate_formatting_penalty(text: str, sections: Dict[str, str]) -> Dict[str, Any]:
     """Calculate formatting penalty based on resume structure."""
-    penalties = {"total": 0, "details": []}
+    penalties: Dict[str, Any] = {"total": 0, "details": []}
 
     if "skills" not in sections:
         penalties["total"] += SECTION_PENALTIES["missing_skills"]
@@ -380,7 +377,7 @@ def detect_keyword_stuffing(resume_text: str, keywords: List[str]) -> Dict[str, 
       1. Any single keyword repeated > MAX_KEYWORD_REPEATS times
       2. Total keyword density > MAX_KEYWORD_DENSITY of all tokens
     """
-    result = {"is_stuffed": False, "penalty": 0, "flagged_keywords": [], "keyword_density": 0.0}
+    result: Dict[str, Any] = {"is_stuffed": False, "penalty": 0, "flagged_keywords": [], "keyword_density": 0.0}
 
     if not keywords or not resume_text:
         return result
@@ -394,7 +391,7 @@ def detect_keyword_stuffing(resume_text: str, keywords: List[str]) -> Dict[str, 
 
     for kw in keywords:
         kw_lower = kw.lower()
-        count = text_lower.count(kw_lower)
+        count = len(re.findall(r"(?<![\w+#])" + re.escape(kw_lower) + r"(?![\w+#])", text_lower)) if kw_lower else 0
         total_keyword_hits += count
 
         if count > MAX_KEYWORD_REPEATS:
@@ -419,9 +416,9 @@ def calculate_recency_bonus(text: str) -> Dict[str, Any]:
     Bonus for activity within the last 2 years, penalty for large gaps.
     """
     current_year = datetime.now().year
-    years = extract_years_from_text(text)
+    years = [year for year in extract_years_from_text(text) if year <= current_year]
 
-    result = {"bonus": 0, "most_recent_year": None, "gap_years": 0, "details": ""}
+    result: Dict[str, Any] = {"bonus": 0, "most_recent_year": None, "gap_years": 0, "details": ""}
 
     if not years:
         result["details"] = "No dates found"

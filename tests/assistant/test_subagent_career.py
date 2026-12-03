@@ -34,12 +34,15 @@ def test_extract_candidate_skills_real_text() -> None:
 def test_calculate_deep_ats_metrics_calculation() -> None:
     """Test ATS metric computation against job requirements."""
     resume_text = "Experienced with Python, SQL, AWS cloud infrastructure, CI/CD pipelines, and PyTest."
-    jd_text = "Looking for a Python developer proficient in SQL, AWS, and unit testing."
+    jd_text = "Looking for a Python developer proficient in SQL, AWS, and Kubernetes."
 
     metrics = calculate_deep_ats_metrics(resume_text, jd_text)
     assert isinstance(metrics, dict)
     assert "ats_score" in metrics
     assert 0.0 <= float(metrics["ats_score"]) <= 100.0
+    assert metrics["sub_scores"]["skill_match"] > 0
+    assert any(item["keyword"] == "python" for item in metrics["matched_keywords"])
+    assert "kubernetes" in {word for group in metrics["missing_keywords"].values() for word in group}
 
 
 def test_get_salary_and_role_estimate_logic(monkeypatch) -> None:

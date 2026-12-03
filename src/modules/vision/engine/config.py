@@ -179,25 +179,29 @@ class Config:
         config = cls()
 
         # YOLO settings
-        if os.getenv("YOLO_MODEL"):
-            config.yolo.model_name = os.getenv("YOLO_MODEL")
-        if os.getenv("YOLO_CONFIDENCE"):
-            config.yolo.confidence_threshold = float(os.getenv("YOLO_CONFIDENCE"))
+        if value := os.getenv("YOLO_MODEL"):
+            config.yolo.model_name = value
+        if value := os.getenv("YOLO_CONFIDENCE"):
+            try:
+                config.yolo.confidence_threshold = float(value)
+            except ValueError as exc:
+                raise ValueError("YOLO_CONFIDENCE must be a number between 0 and 1.") from exc
 
         # BLIP settings
-        if os.getenv("BLIP_MODEL"):
-            config.blip.model_name = os.getenv("BLIP_MODEL")
-        if os.getenv("BLIP_DEVICE"):
-            config.blip.device = os.getenv("BLIP_DEVICE")
+        if value := os.getenv("BLIP_MODEL"):
+            config.blip.model_name = value
+        if value := os.getenv("BLIP_DEVICE"):
+            config.blip.device = value
 
         # Logging
-        if os.getenv("LOG_LEVEL"):
-            config.logging.level = os.getenv("LOG_LEVEL")
+        if value := os.getenv("LOG_LEVEL"):
+            config.logging.level = value
 
         # Web app
-        if os.getenv("DEFAULT_THEME"):
-            config.webapp.default_theme = os.getenv("DEFAULT_THEME")
+        if value := os.getenv("DEFAULT_THEME"):
+            config.webapp.default_theme = value
 
+        config.validate()
         return config
 
     def validate(self) -> bool:

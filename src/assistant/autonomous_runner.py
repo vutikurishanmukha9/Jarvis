@@ -66,12 +66,11 @@ class AutonomousRunner:
         if self.orchestrator and hasattr(self.orchestrator, "tools"):
             # Ensure orchestrator has workspace tools
             ws_tools = get_workspace_tools()
-            for t in ws_tools:
-                if t.name not in [x.name for x in self.orchestrator.tools]:
-                    self.orchestrator.tools.append(t)
-            # Rebuild executor with all tools
-            if hasattr(self.orchestrator, "_build_executor"):
-                self.orchestrator.agent_executor = self.orchestrator._build_executor()
+            names = {tool.name for tool in self.orchestrator.tools}
+            missing = [tool for tool in ws_tools if tool.name not in names]
+            if missing:
+                self.orchestrator.tools.extend(missing)
+                self.orchestrator.agent_graph = self.orchestrator._build_agent_graph()
 
     def _build_dependency_context(self, task: Dict[str, Any]) -> str:
         """
@@ -139,7 +138,7 @@ class AutonomousRunner:
                 verify_text = verify_result.get("output", "").strip()
 
             # Parse the verification response
-            first_line = verify_text.split("\n")[0].strip().upper()
+            first_line = verify_text.split("\n")[0].strip(" *_`.:!").upper()
             reason = verify_text.split("\n")[1].strip() if "\n" in verify_text else "No reason provided."
 
             if first_line == "PASS":
@@ -188,7 +187,9 @@ class AutonomousRunner:
         self._artifact_store.clear()
         if resume:
             self._artifact_store.update(
-                (task["id"], task["result"]) for task in tasks if task.get("status") == "completed"
+                (task["id"], task["result"])
+                for task in tasks
+                if task.get("status") in {"completed", "completed_with_warnings"}
             )
         save_progress()
 
@@ -349,6 +350,7 @@ class AutonomousRunner:
                             # Final attempt also failed verification — accept with warning
                             task["status"] = "completed_with_warnings"
                             task["result"] = task_result_text
+                            self._artifact_store[task_id] = task_result_text
                             task["verification"] = verification
 
                 except ExecutionStopped as exc:
@@ -442,7 +444,7 @@ class AutonomousRunner:
 
             saved_files = listed()
             for task in plan["tasks"]:
-                if task.get("status") == "completed":
+                if task.get("status") in {"completed", "completed_with_warnings"}:
                     try:
                         _verify_artifacts(
                             [item for item in saved_files if item.task_id == task["id"]],

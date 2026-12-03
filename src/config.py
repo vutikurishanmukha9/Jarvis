@@ -153,7 +153,7 @@ class SystemConfig(BaseModel):
             raise ValueError(f"Unsupported provider '{v}'. Must be one of: {list(PROVIDERS.keys())}")
         return v
 
-    @field_validator("temperature")
+    @field_validator("temperature", mode="before")
     @classmethod
     def clamp_temp(cls, v: float) -> float:
         return max(0.0, min(1.0, float(v)))
@@ -184,5 +184,5 @@ class SystemConfig(BaseModel):
                 pass
 
         model = os.getenv("JARVIS_MODEL") or PROVIDERS[provider]["default_model"]
-        base_url = os.getenv("JARVIS_BASE_URL") if provider == "Custom" else None
+        base_url = os.getenv("JARVIS_BASE_URL") if provider == "Custom" else PROVIDERS[provider]["base_url"]
         return cls(api_provider=provider, api_key=key, model_name=model, base_url=base_url)

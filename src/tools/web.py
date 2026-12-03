@@ -21,7 +21,7 @@ from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import BaseTool, tool
 
 from ..execution_context import ExecutionStopped, current_execution, remaining_timeout
-from .cleaner import sanitize_scraped_content
+from .cleaner import frame_external_text, sanitize_scraped_content, strip_hidden_elements, strip_html_comments
 
 logger = logging.getLogger(__name__)
 
@@ -152,8 +152,11 @@ def fetch_public_page(url: str, headers: dict) -> tuple[str, str]:
                 continue
             if not 200 <= response.status < 300:
                 raise ValueError(f"Website returned HTTP {response.status}.")
-            content_length = response.headers.get("Content-Length")
-            if content_length and int(content_length) > MAX_RESPONSE_BYTES:
+            try:
+                content_length = int(response.headers.get("Content-Length") or 0)
+            except ValueError:
+                content_length = 0
+            if content_length > MAX_RESPONSE_BYTES:
                 raise ValueError(f"Response too large. Maximum allowed: {MAX_RESPONSE_BYTES // 1024}KB.")
             content = bytearray()
             for chunk in response.stream(16_384, decode_content=True):
@@ -192,7 +195,9 @@ def wikipedia_lookup(query: str) -> str:
         output = f"=== Wikipedia: {page.title} ===\nURL: {page.url}\n\n{summary}\n"
         if len(search_results) > 1:
             output += f"\nRelated Topics: {', '.join(search_results[1:])}"
-        return output
+        return frame_external_text(output)
+    except ExecutionStopped:
+        raise
     except Exception as e:
         logger.warning(f"Wikipedia lookup error: {str(e)}")
         return f"Wikipedia lookup error for '{query}': {str(e)}"
@@ -220,7 +225,7 @@ def read_webpage_content(url: str) -> str:
         title = soup.title.string.strip() if soup.title and soup.title.string else url
         sanitized_content = sanitize_scraped_content(text, max_length=4000)
 
-        return f"=== Web Page: {title} ===\nURL: {url}\n\n{sanitized_content}"
+        return frame_external_text(f"=== Web Page: {title} ===\nURL: {url}\n\n{sanitized_content}", 4500)
     except ExecutionStopped:
         raise
     except Exception as e:
@@ -272,11 +277,15 @@ def scrape_web_adaptive(url: str, css_selector: str = "body") -> str:
 
             from scrapling.parser import Adaptor
 
-            doc = Adaptor(html_text)
+            strip_html_comments(soup)
+            strip_hidden_elements(soup)
+            doc = Adaptor(str(soup))
             elements = doc.css(css_selector)
             if elements:
-                text_items = [el.text.strip() for el in elements if el.text and el.text.strip()]
-                extracted_text = "\n\n".join(text_items[:25])
+                text_items = [element.get_all_text(strip=True) for element in elements[:25]]
+                extracted_text = "\n\n".join(item for item in text_items if item)
+        except ExecutionStopped:
+            raise
         except Exception as e:
             logger.debug(f"Scrapling parser fallback: {e}")
 
@@ -285,12 +294,15 @@ def scrape_web_adaptive(url: str, css_selector: str = "body") -> str:
             extracted_text = sanitize_scraped_content(html_text, max_length=4000)
             engine_used = "Standard Parser Fallback"
 
-        return (
+        return frame_external_text(
             f"=== Web Page: {page_title} ===\n"
             f"URL: {url}\n"
             f"Engine: {engine_used} (Selector: '{css_selector}')\n\n"
-            f"{extracted_text}"
+            f"{extracted_text}",
+            4500,
         )
+    except ExecutionStopped:
+        raise
     except Exception as e:
         logger.error(f"scrape_web_adaptive error for {url}: {e}")
         return f"Failed to scrape webpage '{url}': {str(e)}"
@@ -345,6 +357,8 @@ def crawl_web_dynamic(url: str, css_selector: str = "") -> str:
 
             try:
                 loop = asyncio.get_event_loop()
+            except ExecutionStopped:
+                raise
             except RuntimeError:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
@@ -356,16 +370,21 @@ def crawl_web_dynamic(url: str, css_selector: str = "") -> str:
 
             markdown_res = loop.run_until_complete(_run_crawl())
             if markdown_res:
-                return (
+                return frame_external_text(
                     f"=== Dynamic Web Page: {url} ===\n"
                     f"Engine: Crawl4AI (JS Hydrated + Fit-Markdown)\n\n"
-                    f"{markdown_res[:4500]}"
+                    + sanitize_scraped_content(markdown_res, max_length=4500),
+                    4750,
                 )
+        except ExecutionStopped:
+            raise
         except Exception as c_err:
             logger.debug(f"Crawl4AI execution fallback: {c_err}")
 
         # Fallback to standard safe reader if Crawl4AI browser environment is not initialized
         return read_webpage_content.func(url)
+    except ExecutionStopped:
+        raise
     except Exception as e:
         logger.error(f"crawl_web_dynamic error for {url}: {e}")
         return f"Failed to crawl dynamic webpage '{url}': {str(e)}"
@@ -407,11 +426,12 @@ def map_website_urls(root_url: str, search_query: str = "") -> str:
                 if data.get("success"):
                     links = data.get("links", [])[:30]
                     formatted = "\n".join(f"- {link}" for link in links)
-                    return (
+                    return frame_external_text(
                         f"=== Firecrawl Domain Map for {root_url} ===\n"
-                        f"Search Filter: '{search_query}' | Discovered: {len(links)} URLs\n\n"
-                        f"{formatted}"
+                        f"Search Filter: '{search_query}' | Discovered: {len(links)} URLs\n\n" + formatted
                     )
+            except ExecutionStopped:
+                raise
             except Exception as f_err:
                 logger.debug(f"Firecrawl API error: {f_err}, using native sitemapper fallback")
 
@@ -435,7 +455,7 @@ def map_website_urls(root_url: str, search_query: str = "") -> str:
                 if (
                     not search_query
                     or search_query.lower() in full_url.lower()
-                    or (a_tag.string and search_query.lower() in a_tag.string.lower())
+                    or search_query.lower() in a_tag.get_text(" ", strip=True).lower()
                 ):
                     discovered_links.add(full_url)
 
@@ -444,23 +464,31 @@ def map_website_urls(root_url: str, search_query: str = "") -> str:
             return f"No matching URLs found on '{root_url}' matching filter '{search_query}'."
 
         formatted_links = "\n".join(f"- {link}" for link in sorted_links)
-        return (
+        return frame_external_text(
             f"=== Firecrawl Sitemapper: {root_url} ===\n"
             f"Filter: '{search_query or 'All'}' | Discovered URLs ({len(sorted_links)}):\n\n"
             f"{formatted_links}\n\n"
             f"Tip: Use read_webpage_content or crawl_web_dynamic on any of the URLs above."
         )
+    except ExecutionStopped:
+        raise
     except Exception as e:
         logger.error(f"map_website_urls error for {root_url}: {e}")
         return f"Failed to map URLs for '{root_url}': {str(e)}"
 
 
+@tool
+def duckduckgo_search(query: str) -> str:
+    """Search public web results for current information."""
+    remaining_timeout(30)
+    result = DuckDuckGoSearchRun().invoke({"query": query})
+    return frame_external_text(str(result))
+
+
 def get_web_tools() -> List[BaseTool]:
     """Retrieve the expanded 3-Tier suite of web research and intelligence tools."""
     return [
-        DuckDuckGoSearchRun(
-            description="Search the web for up-to-date information, news, current events, and live data."
-        ),
+        duckduckgo_search,
         wikipedia_lookup,
         read_webpage_content,
         scrape_web_adaptive,

@@ -41,6 +41,8 @@ def strip_html_comments(soup: BeautifulSoup) -> None:
 def strip_hidden_elements(soup: BeautifulSoup) -> None:
     """Find and remove elements explicitly concealed via CSS or hidden attributes."""
     for tag in soup.find_all(True):
+        if tag.attrs is None:
+            continue
         # 1. Elements with 'hidden' attribute
         if tag.has_attr("hidden") or tag.get("aria-hidden") == "true":
             tag.decompose()
@@ -89,8 +91,15 @@ def sanitize_scraped_content(raw_html: str, max_length: int = 4000) -> str:
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     cleaned_text = "\n".join(lines)
 
-    # Step 3: Strip invisible Unicode
-    cleaned_text = strip_invisible_unicode(cleaned_text)
+    return frame_external_text(cleaned_text, max_length)
+
+
+def frame_external_text(text: str, max_length: int = 4000) -> str:
+    """Normalize external text and frame it as untrusted data."""
+    cleaned_text = strip_invisible_unicode(text)
+    for pattern in SUSPICIOUS_INJECTION_PATTERNS:
+        cleaned_text = pattern.sub("[REMOVED_UNTRUSTED_DIRECTIVE]", cleaned_text)
+    cleaned_text = re.sub(r"\[EXTERNAL_WEB_CONTENT_(?:START|END)\]", "", cleaned_text, flags=re.IGNORECASE)
 
     # Step 4: Truncate safely
     truncated = cleaned_text[:max_length]

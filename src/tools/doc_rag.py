@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,7 +25,7 @@ from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 
-from ..execution_context import remaining_timeout
+from ..execution_context import ExecutionStopped, remaining_timeout
 
 # Ensure vendored MinerU / sciparse is discoverable on sys.path
 _MINERU_DIR = Path(__file__).resolve().parent.parent.parent / "sciparse"
@@ -401,6 +402,8 @@ def _ocr_pdf_page(page: Any) -> str:
             if image.image.width * image.image.height <= 16_000_000:
                 fragments.append(pytesseract.image_to_string(image.image, timeout=remaining_timeout(8)))
         return "\n".join(fragments)
+    except ExecutionStopped:
+        raise
     except (ImportError, OSError, RuntimeError, ValueError):
         return ""
 
@@ -520,6 +523,8 @@ def extract_text_from_file(file: Any, prefer_engine: Optional[str] = None) -> Tu
             decoded = content_bytes.decode("utf-8", errors="ignore")
             text = f"=== Document: {file_name} ===\n{decoded}"
 
+    except ExecutionStopped:
+        raise
     except Exception as e:
         logger.error(f"Error extracting text from {file_name}: {str(e)}", exc_info=True)
         metadata["error"] = str(e)
@@ -546,6 +551,8 @@ def process_documents_and_build_vector_store(
     chunks: List[str] = []
     chunk_metadata: List[Dict[str, Any]] = []
     file_summaries = []
+    chunk_size = max(1, chunk_size)
+    chunk_overlap = max(0, min(chunk_overlap, chunk_size - 1))
     splitter = RecursiveCharacterTextSplitter(
         separators=["\n\n", "\n", " ", ""], chunk_size=chunk_size, chunk_overlap=chunk_overlap
     )
@@ -612,7 +619,11 @@ def create_document_retriever_tool(vector_store: FAISS, top_k: int = 4) -> BaseT
 
 
 NO_DOCUMENT_ANSWER = "I couldn't find enough evidence in the uploaded documents to answer this question."
-_NUMBERS = re.compile(r"\d[\d,.]*\d|\d")
+_NUMBERS = re.compile(r"(?<!\d)[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|(?<![\d.])[+-]?\.[0-9]+")
+
+
+def _numeric_values(text: str) -> set[Decimal]:
+    return {Decimal(value.replace(",", "")) for value in _NUMBERS.findall(text)}
 
 
 def _normalized_excerpt(text: str) -> str:
@@ -686,7 +697,7 @@ def answer_document_question(
         claim = _normalized_excerpt(claim)
         if passage is None or quote not in _normalized_excerpt(passage.page_content):
             return NO_DOCUMENT_ANSWER
-        if not set(_NUMBERS.findall(claim)).issubset(_NUMBERS.findall(quote)):
+        if not _numeric_values(claim).issubset(_numeric_values(quote)):
             return NO_DOCUMENT_ANSWER
         meta = passage.metadata
         source = _normalized_excerpt(str(meta["source"]))

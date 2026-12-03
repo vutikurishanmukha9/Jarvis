@@ -11,8 +11,10 @@ import logging
 import os
 import tempfile
 import threading
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional, Union
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -149,26 +151,30 @@ def transcribe_voice_directive(
                         vad_parameters=dict(min_silence_duration_ms=500),
                     )
                     transcribed_text = " ".join(seg.text.strip() for seg in segments).strip()
-                    if transcribed_text:
-                        return {
-                            "success": True,
-                            "text": transcribed_text,
-                            "language": info.language if info else "en",
-                            "duration": getattr(info, "duration", 0.0),
-                            "engine": "faster-whisper-local",
-                            "error": None,
-                        }
+                    return {
+                        "success": bool(transcribed_text),
+                        "text": transcribed_text,
+                        "language": info.language if info else "en",
+                        "duration": getattr(info, "duration", 0.0),
+                        "engine": "faster-whisper-local",
+                        "error": None if transcribed_text else "No speech detected.",
+                    }
             except Exception as local_err:
                 logger.warning("Local faster-whisper transcription error: %s. Falling back to API...", local_err)
 
         # 2. Fallback Engine: Cloud Whisper API (OpenAI / OpenRouter)
+        if base_url and urlsplit(base_url).hostname in {"openrouter.ai", "www.openrouter.ai"}:
+            base_url = None
+            api_key = None
         effective_key = api_key or os.environ.get("OPENAI_API_KEY")
         if effective_key:
             try:
                 import openai
 
-                client = openai.OpenAI(api_key=effective_key, base_url=base_url)
-                with open(audio_path, "rb") as f:
+                with (
+                    closing(openai.OpenAI(api_key=effective_key, base_url=base_url)) as client,
+                    open(audio_path, "rb") as f,
+                ):
                     transcript_resp = client.audio.transcriptions.create(
                         model="whisper-1",
                         file=f,

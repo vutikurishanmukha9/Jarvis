@@ -128,7 +128,9 @@ class MissionStore:
         root = (
             self.workspace if owner == "local" else owner_directory(self.workspace.parent / "private-workspaces", owner)
         )
-        path = root.absolute() / "missions" / mission_id
+        if root.is_symlink():
+            raise MissionError("Mission workspace must be a regular directory.")
+        path = root.resolve() / "missions" / mission_id
         if path.resolve() != path:
             raise MissionError("Mission workspace must be a regular directory.")
         return path

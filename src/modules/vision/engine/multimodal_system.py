@@ -56,14 +56,14 @@ class MultimodalAI:
         self.llm_type = llm_type
 
         # Initialize services
-        self.vision_service = None
-        self.llm_service = None
+        self.vision_service: LocalYoloService | None = None
+        self.llm_service: LocalBlipService | LlaVAService | None = None
 
         # Initialize components
         self._initialize_components()
 
         # Store results from last processing
-        self.last_results = {}
+        self.last_results: Dict[str, Any] = {}
 
         logger.info(f"MultimodalAI system initialized successfully (LLM: {self.llm_type})")
 
@@ -94,7 +94,7 @@ class MultimodalAI:
         try:
             # Unload current service to free memory (crucial for GPU)
             if self.llm_service:
-                del self.llm_service
+                self.llm_service = None
                 import torch
 
                 if torch.cuda.is_available():
@@ -155,7 +155,7 @@ class MultimodalAI:
         except Exception as e:
             return {"error": f"Failed to load image: {str(e)}"}
 
-        results = {
+        results: Dict[str, Any] = {
             "image_path": image_path,
             "question": question,
             "timestamp": datetime.now().isoformat(),
@@ -164,10 +164,15 @@ class MultimodalAI:
             "processing_steps": {},
         }
 
+        vision_service = self.vision_service
+        llm_service = self.llm_service
+        if vision_service is None or llm_service is None:
+            return {"error": "Vision services are unavailable."}
+
         try:
             # Step 1: Object Detection (Vision Service)
             logger.info("Step 1: Object Detection")
-            detections = self.vision_service.detect_objects(
+            detections = vision_service.detect_objects(
                 cv_image,
                 confidence_threshold=analysis_config.get("object_detection", {}).get("confidence_threshold", 0.5),
             )
@@ -185,7 +190,7 @@ class MultimodalAI:
 
             # Step 3: Global Captioning (LLM Service)
             logger.info("Step 3: Global Captioning")
-            global_caption = self.llm_service.caption_image(pil_image)
+            global_caption = llm_service.caption_image(pil_image)
             results["caption"] = {"caption": global_caption}  # Maintain legacy structure
 
             # Step 4: Question Answering (LLM Service)
@@ -197,7 +202,7 @@ class MultimodalAI:
                 full_context += f" Detailed observations: {reasoning_context}"
             else:
                 # Basic features context
-                obj_counts = {}
+                obj_counts: dict[str, int] = {}
                 for obj in detections:
                     obj_counts[obj["class_name"]] = obj_counts.get(obj["class_name"], 0) + 1
                 obj_desc = ", ".join([f"{count} {name}" for name, count in obj_counts.items()])
@@ -208,7 +213,7 @@ class MultimodalAI:
 
             # Answer question using the context + image
             # Note: We pass the image to the service, but the prompt includes the context we built
-            answer = self.llm_service.answer_question(pil_image, question, context=full_context)
+            answer = llm_service.answer_question(pil_image, question, context=full_context)
             results["answer"] = {"answer": answer}  # Maintain legacy structure
 
             # Summary generation (simplified)
@@ -234,6 +239,9 @@ class MultimodalAI:
         Perform Visual Chain-of-Thought analysis.
         Crops interesting objects and captions them individually.
         """
+        llm_service = self.llm_service
+        if llm_service is None:
+            return ""
         observations = []
 
         # Sort detections by confidence and take top 5
@@ -245,11 +253,16 @@ class MultimodalAI:
 
             # Crop image
             try:
-                crop = image.crop((bbox[0], bbox[1], bbox[2], bbox[3]))
+                x1, y1, x2, y2 = map(int, bbox)
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(image.width, x2), min(image.height, y2)
+                if x1 >= x2 or y1 >= y2:
+                    continue
+                crop = image.crop((x1, y1, x2, y2))
 
                 # Caption the crop
                 # We prompt specifically to describe the object
-                crop_caption = self.llm_service.caption_image(crop)
+                crop_caption = llm_service.caption_image(crop)
 
                 observations.append(f"The {class_name} looks like {crop_caption}")
             except Exception as e:
@@ -299,7 +312,7 @@ class MultimodalAI:
         pil_images = []
         cv_images = []
         valid_indices = []
-        results = [None] * len(image_paths)  # Placeholder for results
+        results: List[Dict[str, Any]] = [{} for _ in image_paths]
 
         for i, path in enumerate(image_paths):
             try:
@@ -317,17 +330,24 @@ class MultimodalAI:
         if not valid_indices:
             return results
 
+        vision_service = self.vision_service
+        llm_service = self.llm_service
+        if vision_service is None or llm_service is None:
+            for index in valid_indices:
+                results[index] = {"error": "Vision services are unavailable."}
+            return results
+
         try:
             # Step 1: Batch Object Detection
             logger.info(f"Batch Step 1: Object Detection ({len(cv_images)} images)")
-            batch_detections = self.vision_service.detect_objects_batch(
+            batch_detections = vision_service.detect_objects_batch(
                 cv_images,
                 confidence_threshold=analysis_config.get("object_detection", {}).get("confidence_threshold", 0.5),
             )
 
             # Step 2: Global Captioning
             logger.info("Batch Step 2: Global Captioning")
-            global_captions = self.llm_service.caption_image_batch(pil_images)
+            global_captions = llm_service.caption_image_batch(pil_images)
 
             # Step 3: Question Answering (Context Construction + QA)
             logger.info("Batch Step 3: Question Answering")
@@ -337,7 +357,7 @@ class MultimodalAI:
             for _image_index, detections, caption in zip(valid_indices, batch_detections, global_captions, strict=True):
                 # Build context (simplified for batch)
                 context = f"Image description: {caption}. "
-                obj_counts = {}
+                obj_counts: dict[str, int] = {}
                 for obj in detections:
                     obj_counts[obj["class_name"]] = obj_counts.get(obj["class_name"], 0) + 1
                 obj_desc = ", ".join([f"{count} {name}" for name, count in obj_counts.items()])
@@ -345,7 +365,7 @@ class MultimodalAI:
                     context += f" Objects detected: {obj_desc}."
                 contexts.append(context)
 
-            answers = self.llm_service.answer_question_batch(pil_images, valid_questions, contexts=contexts)
+            answers = llm_service.answer_question_batch(pil_images, valid_questions, contexts=contexts)
 
             # Reassemble results
             for i, idx in enumerate(valid_indices):
@@ -374,6 +394,11 @@ class MultimodalAI:
 
     def cleanup(self) -> None:
         """Clean up services."""
-        # Services might implement their own cleanup if needed
+        self.vision_service = None
+        self.llm_service = None
         self.last_results = {}
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         logger.info("MultimodalAI system cleaned up")

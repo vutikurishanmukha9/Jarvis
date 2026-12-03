@@ -16,6 +16,7 @@ import sys
 import sysconfig
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
@@ -169,7 +170,7 @@ class WindowsJobSandbox:
 
 def run_sandboxed_python_code(
     code: str,
-    memory_limit_mb: int = 256,
+    memory_limit_mb: int = 256 if sys.platform == "win32" else 2048,
     timeout_seconds: float = 30.0,
     cwd: Optional[str] = None,
 ) -> Tuple[int, str, str]:
@@ -178,7 +179,7 @@ def run_sandboxed_python_code(
 
     Args:
         code: Python source code string.
-        memory_limit_mb: Hard RAM cap in megabytes (default 256MB).
+        memory_limit_mb: Memory cap in megabytes, with a larger address space on POSIX.
         timeout_seconds: Hard execution deadline in seconds (default 30s).
         cwd: Optional working directory (defaults to a temporary directory).
 
@@ -197,7 +198,6 @@ def run_sandboxed_python_code(
     if sys.platform != "win32":
         limit = memory_limit_mb * 1024 * 1024
         bootstrap += f"import resource; resource.setrlimit(resource.RLIMIT_AS, ({limit}, {limit})); "
-    bootstrap += "exec(compile(sys.stdin.buffer.read(), '<jarvis-worker>', 'exec'))"  # nosec B102
 
     deadline = time.monotonic() + remaining_timeout(timeout_seconds)
     try:
@@ -216,8 +216,20 @@ def run_sandboxed_python_code(
                 OMP_NUM_THREADS="1",
                 MKL_NUM_THREADS="1",
             )
-            with subprocess.Popen(
-                [python_executable, *python_flags, "-c", bootstrap],
+            script_path = Path(scratch) / "worker.py"
+            script_path.write_text(code, encoding="utf-8")
+            authorized_bootstrap = (
+                bootstrap
+                + "\n"
+                + (
+                    "if sys.stdin.read(1) != '1': sys.exit(1)\n"
+                    f"with open({str(script_path)!r}, encoding='utf-8') as script:\n"
+                    "    exec(compile(script.read(), '<jarvis-worker>', 'exec'))"  # nosec B102
+                )
+            )
+            # The fixed bootstrap releases the approved job only after isolation is attached.
+            with subprocess.Popen(  # nosec B603
+                [python_executable, *python_flags, "-c", authorized_bootstrap],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -229,11 +241,12 @@ def run_sandboxed_python_code(
                 start_new_session=sys.platform != "win32",
             ) as proc:
                 if sys.platform == "win32" and not job.assign_process(proc):
-                    proc.kill()
+                    with suppress(OSError):
+                        proc.kill()
                     proc.communicate()
                     return 1, "", "Sandbox Execution Error: Unable to attach the worker to the Windows Job Object."
                 try:
-                    input_code: str | None = code
+                    input_code: str | None = "1"
                     while True:
                         budget = deadline - time.monotonic()
                         if budget <= 0:
@@ -248,7 +261,8 @@ def run_sandboxed_python_code(
                 except (subprocess.TimeoutExpired, ExecutionStopped) as exc:
                     if sys.platform == "win32":
                         job.close()
-                        proc.kill()
+                        with suppress(OSError):
+                            proc.kill()
                     else:
                         try:
                             os.killpg(proc.pid, signal.SIGKILL)  # type: ignore[attr-defined]

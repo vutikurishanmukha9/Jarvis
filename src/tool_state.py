@@ -10,12 +10,14 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
     from PIL.Image import Image
 
+    from src.core.permission_gate import BrowserPermissionGate
     from src.tools.browser import BrowserSessionState
 
 
 @dataclass
 class ToolState:
     browser: "BrowserSessionState | None" = None
+    permission_gate: "BrowserPermissionGate | None" = None
     active_images: dict[str, dict[str, Any]] = field(default_factory=dict)
     annotated_images: "list[tuple[str, Image]]" = field(default_factory=list)
     figures: "list[Figure]" = field(default_factory=list)

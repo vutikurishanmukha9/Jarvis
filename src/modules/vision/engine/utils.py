@@ -109,7 +109,9 @@ def resize_image(image: np.ndarray, target_size: Tuple[int, int], maintain_aspec
             # Create padded image if needed
             if new_w != target_w or new_h != target_h:
                 # Create black background with same dtype
-                padded = np.zeros((target_h, target_w, 3), dtype=image.dtype)
+                if image.ndim == 3 and resized.ndim == 2:
+                    resized = resized[..., None]
+                padded = np.zeros((target_h, target_w, *resized.shape[2:]), dtype=image.dtype)
 
                 # Center the resized image
                 y_offset = (target_h - new_h) // 2

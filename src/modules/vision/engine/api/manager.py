@@ -27,8 +27,8 @@ class JobManager:
         # Batching configuration
         self.batch_size = batch_size
         self.max_latency = max_latency
-        self.queue = asyncio.Queue()
-        self.processing_task = None
+        self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.processing_task: asyncio.Task[None] | None = None
         self.running = False
 
     async def start(self):
@@ -97,7 +97,7 @@ class JobManager:
 
         return job_id
 
-    async def _batch_loop(self):
+    async def _batch_loop(self) -> None:
         """Infinite loop to process batches."""
         logger.info("Batch loop active")
         while self.running:

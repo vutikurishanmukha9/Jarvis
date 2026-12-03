@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -40,7 +41,7 @@ class SQLiteMemoryStore:
 
     def _init_db(self) -> None:
         """Initialize relational schema and FTS5 full-text search virtual tables."""
-        with self._lock, self._get_connection() as conn:
+        with self._lock, closing(self._get_connection()) as conn, conn:
             # 1. Sessions table
             conn.execute(
                 """
@@ -110,7 +111,7 @@ class SQLiteMemoryStore:
         now = time.time()
         tools_json = json.dumps(tools_called or [])
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, closing(self._get_connection()) as conn, conn:
             # Upsert session
             conn.execute(
                 """
@@ -146,15 +147,16 @@ class SQLiteMemoryStore:
         Execute sub-millisecond FTS5 search across historical turns.
         Supports keyword matching, boolean operators, and prefixes.
         """
-        clean_query = query.strip().replace('"', '""')
+        clean_query = query.strip()
         if not clean_query:
             return []
 
         # Sanitize for FTS5 match query
-        match_expr = f'"{clean_query}"' if " " in clean_query else f"{clean_query}*"
+        quoted = '"' + clean_query.replace('"', '""') + '"'
+        match_expr = quoted if any(char.isspace() for char in clean_query) else f"{quoted}*"
 
         results: List[Dict[str, Any]] = []
-        with self._lock, self._get_connection() as conn:
+        with self._lock, closing(self._get_connection()) as conn, conn:
             try:
                 cursor = conn.execute(
                     """
@@ -199,20 +201,21 @@ class SQLiteMemoryStore:
 
         return results
 
-    def get_session_turns(self, session_id: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    def get_session_turns(
+        self, session_id: str, limit: Optional[int] = None, *, recent: bool = False
+    ) -> List[Dict[str, Any]]:
         """Retrieve turns for a specific session ordered chronologically."""
         turns = []
         limit_val = int(limit) if limit is not None else -1
-        with self._lock, self._get_connection() as conn:
+        with self._lock, closing(self._get_connection()) as conn, conn:
             cursor = conn.execute(
                 """
-                SELECT id, role, content, timestamp, tools_called
-                FROM turns
-                WHERE session_id = ?
-                ORDER BY id ASC
-                LIMIT ?
+                SELECT id, role, content, timestamp, tools_called FROM (
+                    SELECT id, role, content, timestamp, tools_called FROM turns WHERE session_id = ?
+                    ORDER BY CASE WHEN ? THEN -id ELSE id END LIMIT ?
+                ) ORDER BY id ASC
                 """,
-                (session_id, limit_val),
+                (session_id, recent, limit_val),
             )
             for row in cursor.fetchall():
                 turns.append(
@@ -227,12 +230,12 @@ class SQLiteMemoryStore:
         return turns
 
     def get_recent_turns(self, session_id: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Retrieve recent turns for a specific session (alias for get_session_turns with limit)."""
-        return self.get_session_turns(session_id, limit=limit)
+        """Retrieve recent turns for a specific session (returned in chronological order)."""
+        return self.get_session_turns(session_id, limit=limit, recent=True)
 
     def count_total_turns(self) -> int:
         """Count total historical conversation turns indexed."""
-        with self._lock, self._get_connection() as conn:
+        with self._lock, closing(self._get_connection()) as conn, conn:
             cursor = conn.execute("SELECT COUNT(*) FROM turns")
             return cursor.fetchone()[0]
 

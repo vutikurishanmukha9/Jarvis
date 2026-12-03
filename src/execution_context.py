@@ -41,10 +41,10 @@ def execution_scope(**changes) -> Iterator[None]:
 
 
 def owner_directory(parent: Path, owner: str) -> Path:
-    root = parent.absolute()
+    root = parent.resolve()
     digest = hashlib.sha256(owner.encode()).hexdigest()[:32]
     path = root / digest
-    if root.resolve() != root or path.resolve() != path:
+    if parent.is_symlink() or path.is_symlink() or path.resolve() != path:
         raise ValueError("Owner storage must be a regular directory.")
     return path
 

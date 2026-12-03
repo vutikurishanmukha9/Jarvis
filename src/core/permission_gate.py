@@ -12,9 +12,13 @@ Enforces zero-trust automated browser navigation policies across 25+ browser per
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
+from threading import Lock
 from typing import Any, Dict, Optional, Tuple
+
+from ..tool_state import get_tool_state
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +298,7 @@ class BrowserPermissionGate:
     """
 
     def __init__(self) -> None:
+        self._lock = Lock()
         self._custom_policies: Dict[str, Tuple[PermissionPolicy, str, Optional[Dict[str, Any]]]] = {}
 
     def _normalize_name(self, permission: str) -> str:
@@ -314,13 +319,15 @@ class BrowserPermissionGate:
         norm = self._normalize_name(permission)
 
         # 1. Check custom override policies
-        if norm in self._custom_policies:
-            policy, reason, mock_payload = self._custom_policies[norm]
+        with self._lock:
+            custom = self._custom_policies.get(norm)
+        if custom is not None:
+            policy, reason, mock_payload = custom
             return PermissionEvaluationResult(
                 permission=norm,
                 decision=policy,
                 reason=reason,
-                mock_payload=mock_payload,
+                mock_payload=deepcopy(mock_payload),
                 requires_user_prompt=(policy == PermissionPolicy.REQUIRE_HUMAN_APPROVAL),
             )
 
@@ -331,7 +338,7 @@ class BrowserPermissionGate:
                 permission=norm,
                 decision=policy,
                 reason=reason,
-                mock_payload=mock_payload,
+                mock_payload=deepcopy(mock_payload),
                 requires_user_prompt=(policy == PermissionPolicy.REQUIRE_HUMAN_APPROVAL),
             )
 
@@ -354,17 +361,22 @@ class BrowserPermissionGate:
     ) -> None:
         """Set a runtime custom policy override for a specific permission."""
         norm = self._normalize_name(permission)
-        self._custom_policies[norm] = (policy, reason, mock_payload)
+        with self._lock:
+            self._custom_policies[norm] = (policy, reason, deepcopy(mock_payload))
 
     def reset_policies(self) -> None:
         """Reset all runtime custom policies back to default baseline."""
-        self._custom_policies.clear()
+        with self._lock:
+            self._custom_policies.clear()
 
 
-# Global active permission gate singleton
-_ACTIVE_PERMISSION_GATE = BrowserPermissionGate()
+_PERMISSION_GATE_LOCK = Lock()
 
 
 def get_permission_gate() -> BrowserPermissionGate:
-    """Retrieve active singleton BrowserPermissionGate."""
-    return _ACTIVE_PERMISSION_GATE
+    """Retrieve the permission gate for the active tool session."""
+    state = get_tool_state()
+    with _PERMISSION_GATE_LOCK:
+        if state.permission_gate is None:
+            state.permission_gate = BrowserPermissionGate()
+        return state.permission_gate

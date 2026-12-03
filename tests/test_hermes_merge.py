@@ -8,6 +8,8 @@ Unit and integration tests for merged Hermes Agent capabilities in J.A.R.V.I.S.:
 
 from pathlib import Path
 
+import yaml
+
 from src.assistant.skill_learner import SkillLearner
 from src.core.sqlite_session import SQLiteMemoryStore, get_sqlite_memory
 from src.modules.gateway.telegram_bridge import TelegramGateway, get_telegram_gateway
@@ -45,6 +47,7 @@ def test_sqlite_memory_store_lifecycle(tmp_path: Path):
     assert "Kubernetes" in turns[0]["content"]
     assert turns[1]["role"] == "assistant"
     assert "TLS" in turns[1]["content"]
+    assert store.get_recent_turns(session_id, limit=1) == turns[-1:]
 
     # Verify FTS5 keyword matching
     matches = store.search_memory("Kubernetes")
@@ -60,6 +63,10 @@ def test_sqlite_memory_store_lifecycle(tmp_path: Path):
     # Search non-existent token
     empty_matches = store.search_memory("xyznonexistentterm123")
     assert len(empty_matches) == 0
+
+    store.record_turn(session_id=session_id, role="user", content="Compare gpt-4o and the NOT operator.")
+    assert store.search_memory("gpt-4o")[0]["session_id"] == session_id
+    assert store.search_memory("NOT")[0]["session_id"] == session_id
 
 
 def test_sqlite_memory_singleton():
@@ -114,8 +121,9 @@ def test_skill_learner_workflow(tmp_path: Path):
     skill_file = skills_dir / slug / "SKILL.md"
     assert skill_file.exists()
     content = skill_file.read_text(encoding="utf-8")
-    assert "name: competitor-pricing-audit" in content
-    assert "tools: ['audit_outreach_campaign', 'scrapling_adaptive_scraper']" in content
+    metadata = yaml.safe_load(content.split("---", 2)[1])
+    assert metadata["name"] == "competitor-pricing-audit"
+    assert metadata["tools"] == ["audit_outreach_campaign", "scrapling_adaptive_scraper"]
     assert "## Execution Procedure" in content
     assert "Fetch competitor catalog" in content
     assert "Generate pricing matrix" in content

@@ -21,7 +21,6 @@ from .utils import convert_bgr_to_rgb, draw_bounding_box, get_image_info, load_i
 
 # Set up logging
 logger = logging.getLogger(__name__)
-YOLO = get_yolo_class()
 
 
 class ImageProcessor:
@@ -43,9 +42,9 @@ class ImageProcessor:
             yolo_model (str): Path to YOLO model weights or model name
         """
         self.yolo_model_path = yolo_model
-        self.yolo_model = None
-        self.current_image = None
-        self.preprocessed_image = None
+        self.yolo_model: Any = None
+        self.current_image: np.ndarray | None = None
+        self.preprocessed_image: np.ndarray | None = None
 
         # Load YOLO model
         self._load_yolo_model()
@@ -55,7 +54,7 @@ class ImageProcessor:
     def _load_yolo_model(self) -> None:
         """Load the YOLO model for object detection."""
         try:
-            self.yolo_model = YOLO(self.yolo_model_path)
+            self.yolo_model = get_yolo_class()(self.yolo_model_path)
             logger.info(f"Successfully loaded YOLO model: {self.yolo_model_path}")
         except Exception as e:
             logger.error(f"Failed to load YOLO model {self.yolo_model_path}: {str(e)}")
@@ -163,15 +162,16 @@ class ImageProcessor:
         Returns:
             List[Dict[str, Any]]: List of dominant colors with metadata
         """
-        if self.current_image is None:
+        image = self.current_image
+        if image is None:
             logger.error("No image loaded for color extraction")
             return []
 
         try:
             if method == "kmeans":
-                return self._extract_colors_kmeans(num_colors)
+                return self._extract_colors_kmeans(image, num_colors)
             elif method == "histogram":
-                return self._extract_colors_histogram(num_colors)
+                return self._extract_colors_histogram(image, num_colors)
             else:
                 logger.error(f"Unknown color extraction method: {method}")
                 return []
@@ -180,22 +180,21 @@ class ImageProcessor:
             logger.error(f"Error extracting colors: {str(e)}")
             return []
 
-    def _extract_colors_kmeans(self, num_colors: int) -> List[Dict[str, Any]]:
+    def _extract_colors_kmeans(self, image: np.ndarray, num_colors: int) -> List[Dict[str, Any]]:
         """Extract colors using K-means clustering."""
         # Reshape image to be a list of pixels
-        image_rgb = convert_bgr_to_rgb(self.current_image)
-        data = image_rgb.reshape((-1, 3))
-        data = np.float32(data)
+        image_rgb = convert_bgr_to_rgb(image)
+        data: np.ndarray = image_rgb.reshape((-1, 3)).astype(np.float32)
 
         # Define criteria and apply K-means
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
         _, labels, centers = cv2.kmeans(data, num_colors, None, criteria, 10, cv2.KMEANS_RANDOM_CENTERS)
 
         # Convert centers to uint8 and calculate percentages
-        centers = np.uint8(centers)
+        centers = np.asarray(centers, dtype=np.uint8)
         labels = labels.flatten()
 
-        colors = []
+        colors: List[Dict[str, Any]] = []
         for i, center in enumerate(centers):
             percentage = (np.sum(labels == i) / len(labels)) * 100
 
@@ -214,13 +213,13 @@ class ImageProcessor:
         logger.info(f"Extracted {len(colors)} dominant colors using K-means")
         return colors
 
-    def _extract_colors_histogram(self, num_colors: int) -> List[Dict[str, Any]]:
+    def _extract_colors_histogram(self, image: np.ndarray, num_colors: int) -> List[Dict[str, Any]]:
         """Extract colors using color histogram analysis."""
         # Convert to RGB and quantize colors to reduce complexity
-        image_rgb = convert_bgr_to_rgb(self.current_image)
+        image_rgb = convert_bgr_to_rgb(image)
 
         # Quantize to reduce color space
-        quantized = (image_rgb // 32) * 32
+        quantized: np.ndarray = (image_rgb // 32) * 32
 
         # Reshape and count colors
         pixels = quantized.reshape((-1, 3))
@@ -230,7 +229,7 @@ class ImageProcessor:
         most_common = color_counts.most_common(num_colors)
         total_pixels = len(pixels)
 
-        colors = []
+        colors: List[Dict[str, Any]] = []
         for color, count in most_common:
             percentage = (count / total_pixels) * 100
 
@@ -327,7 +326,10 @@ class ImageProcessor:
 
     def _preprocess_for_ocr(self, config: Dict[str, Any]) -> np.ndarray:
         """Apply preprocessing steps to improve OCR accuracy."""
-        processed = self.current_image.copy()
+        original = self.current_image
+        if original is None:
+            raise ValueError("No image loaded for OCR.")
+        processed = original.copy()
 
         try:
             # Convert to grayscale
@@ -345,7 +347,7 @@ class ImageProcessor:
 
             # Apply morphological operations to clean up
             if config.get("morph_operations", True):
-                kernel = np.ones((2, 2), np.uint8)
+                kernel: np.ndarray = np.ones((2, 2), np.uint8)
                 processed = cv2.morphologyEx(processed, cv2.MORPH_CLOSE, kernel)
                 processed = cv2.morphologyEx(processed, cv2.MORPH_OPEN, kernel)
 
@@ -353,7 +355,7 @@ class ImageProcessor:
 
         except Exception as e:
             logger.error(f"Error in OCR preprocessing: {str(e)}")
-            return self.current_image
+            return original
 
     def draw_detections(self, detections: List[Dict[str, Any]], draw_on_original: bool = True) -> np.ndarray:
         """

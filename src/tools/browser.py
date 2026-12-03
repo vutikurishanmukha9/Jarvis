@@ -21,6 +21,7 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from langchain_core.tools import BaseTool, tool
+from soupsieve import SelectorSyntaxError
 
 from ..execution_context import ExecutionStopped
 from ..tool_state import get_tool_state
@@ -126,12 +127,16 @@ def strip_ad_elements_from_dom(raw_html: str) -> str:
 
         # 1. Target tags by name
         for tag in soup.find_all(["ins", "iframe"]):
+            if tag.attrs is None:
+                continue
             if tag.name == "ins" and ("adsbygoogle" in tag.get("class", []) or "ad" in str(tag.get("class", ""))):
                 tag.decompose()
                 removed_count += 1
             elif tag.name == "iframe":
                 src = str(tag.get("src", ""))
-                if any(b in src.lower() for b in BRAVE_SHIELDS_BLOCKED_DOMAINS) or "ad" in src.lower():
+                if is_domain_blocked_by_shields(src) or re.search(
+                    r"(?:^|[/_.-])ads?(?:[/_.-]|$)", urlparse(src).path, re.I
+                ):
                     tag.decompose()
                     removed_count += 1
 
@@ -141,8 +146,9 @@ def strip_ad_elements_from_dom(raw_html: str) -> str:
             re.IGNORECASE,
         )
         for el in soup.find_all(attrs={"class": ad_class_pattern}):
-            el.decompose()
-            removed_count += 1
+            if el.attrs is not None:
+                el.decompose()
+                removed_count += 1
 
         # 3. Target elements by ad/tracker ID keywords
         ad_id_pattern = re.compile(
@@ -150,8 +156,9 @@ def strip_ad_elements_from_dom(raw_html: str) -> str:
             re.IGNORECASE,
         )
         for el in soup.find_all(id=ad_id_pattern):
-            el.decompose()
-            removed_count += 1
+            if el.attrs is not None:
+                el.decompose()
+                removed_count += 1
 
         logger.debug(f"Brave Shields: Stripped {removed_count} ad/tracker elements from DOM.")
         return str(soup)
@@ -169,6 +176,7 @@ class BrowserSessionState:
         self.page_title: str = ""
         self.page_content: str = ""
         self.active_tabs: Dict[str, str] = {"tab-1": "about:blank"}
+        self.tab_pages: dict[str, tuple[str, str, list[str], int, dict[str, str]]] = {}
         self.current_tab_id: str = "tab-1"
         self.scroll_position: int = 0
         self.form_data: Dict[str, str] = {}
@@ -182,6 +190,7 @@ class BrowserSessionState:
         self.page_title = ""
         self.page_content = ""
         self.active_tabs = {"tab-1": "about:blank"}
+        self.tab_pages.clear()
         self.current_tab_id = "tab-1"
         self.scroll_position = 0
         self.form_data.clear()
@@ -211,6 +220,10 @@ def navigate_to_url(url: str) -> str:
     Args:
         url: The web URL to navigate to (must begin with http:// or https://).
     """
+    return _navigate(url)
+
+
+def _navigate(url: str, *, record_history: bool = True) -> str:
     clean_url = url.strip()
     if not clean_url:
         return "Error: URL parameter cannot be empty."
@@ -235,7 +248,8 @@ def navigate_to_url(url: str) -> str:
         soup = BeautifulSoup(page_html, "html.parser")
         title = soup.title.string.strip() if soup.title and soup.title.string else clean_url
 
-        session.history.append(session.current_url)
+        if record_history:
+            session.history.append(session.current_url)
         session.current_url = clean_url
         session.page_title = title
         session.page_content = page_html
@@ -270,8 +284,10 @@ def browser_go_back() -> str:
     if not session.history or session.history[-1] == "about:blank":
         return "Cannot navigate back: Browser history is empty."
 
-    prev_url = session.history.pop()
-    return navigate_to_url.invoke({"url": prev_url})
+    result = _navigate(session.history[-1], record_history=False)
+    if result.startswith("Successfully navigated"):
+        session.history.pop()
+    return result
 
 
 @tool
@@ -285,15 +301,23 @@ def browser_switch_tab(tab_id: str, new_url: Optional[str] = None) -> str:
     """
     session = get_browser_session()
     if tab_id != session.current_tab_id:
-        session.form_data.clear()
-    session.current_tab_id = tab_id
-    if tab_id not in session.active_tabs:
-        session.active_tabs[tab_id] = new_url or "about:blank"
+        session.active_tabs[session.current_tab_id] = session.current_url
+        session.tab_pages[session.current_tab_id] = (
+            session.page_title,
+            session.page_content,
+            session.history,
+            session.scroll_position,
+            session.form_data,
+        )
+        session.current_tab_id = tab_id
+        session.current_url = session.active_tabs.setdefault(tab_id, "about:blank")
+        session.page_title, session.page_content, session.history, session.scroll_position, session.form_data = (
+            session.tab_pages.get(tab_id, ("", "", [], 0, {}))
+        )
 
     if new_url:
-        return navigate_to_url.invoke({"url": new_url})
+        return _navigate(new_url)
 
-    session.current_url = session.active_tabs[tab_id]
     return f"Switched to {tab_id} (Active URL: {session.current_url})"
 
 
@@ -317,7 +341,10 @@ def browser_click_element(selector_or_text: str) -> str:
     soup = BeautifulSoup(session.page_content, "html.parser")
 
     # 1. Try CSS Selector match
-    element = soup.select_one(selector_or_text)
+    try:
+        element = soup.select_one(selector_or_text)
+    except SelectorSyntaxError:
+        element = None
 
     # 2. Fallback to visible text match
     if not element:
@@ -438,7 +465,7 @@ def browser_extract_table(table_index: int = 0) -> str:
     soup = BeautifulSoup(session.page_content, "html.parser")
     tables = soup.find_all("table")
 
-    if not tables or table_index >= len(tables):
+    if not 0 <= table_index < len(tables):
         return f"No table found at index {table_index} (Total tables found: {len(tables)})."
 
     target_table = tables[table_index]

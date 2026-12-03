@@ -93,6 +93,9 @@ if "last_transcribed_audio_hash" not in st.session_state:
 if "last_chat_audio_hash" not in st.session_state:
     st.session_state.last_chat_audio_hash = None
 
+if (restored_persona := st.session_state.pop("restored_persona", None)) in PERSONAS:
+    st.session_state.active_persona = restored_persona
+
 # 4. Sidebar Controls
 with st.sidebar:
     st.markdown("### **J.A.R.V.I.S. Control**")
@@ -120,7 +123,7 @@ with st.sidebar:
 
     # Persona & Reasoning Configuration
     st.markdown("### **Intelligence Persona**")
-    persona_choice = st.selectbox("Active Persona", list(PERSONAS.keys()), index=0)
+    persona_choice = st.selectbox("Active Persona", list(PERSONAS), key="active_persona")
     persona_info = PERSONAS[persona_choice]
     st.caption(f"_{persona_info['tagline']}_")
 
@@ -131,7 +134,7 @@ with st.sidebar:
     )
 
     enable_guardrails = st.toggle(
-        "🛡️ Guardrails AI Defense Engine",
+        "🛡️ Guardrails Defense Engine",
         value=True,
         help="Enables dual-stage input prompt-injection filtering, PII redaction, and output secret suppression.",
     )
@@ -185,6 +188,7 @@ with st.sidebar:
         selected_session = st.selectbox("Resume Past Session", ["Current"] + saved_sessions, index=0)
         if selected_session != "Current" and selected_session != st.session_state.session_id:
             loaded_msgs, loaded_persona = SessionManager.load_session(selected_session)
+            st.session_state.restored_persona = loaded_persona
             st.session_state.session_id = selected_session
             st.session_state.chat_history = loaded_msgs
             st.session_state.message_artifacts = {}
@@ -248,7 +252,7 @@ st.markdown(render_apple_header(persona_choice, mode_label), unsafe_allow_html=T
 if st.session_state.document_summaries or st.session_state.image_summaries:
     with st.container():
         st.markdown("<div class='apple-card'>", unsafe_allow_html=True)
-        st.markdown(f"**Active Knowledge & Visual Feed (Assigned to {user_name}):**")
+        st.markdown(f"**Active Knowledge & Visual Feed (Assigned to {escape(str(user_name))}):**")
         for doc in st.session_state.document_summaries:
             fname = doc.get("filename", "Doc")
             extra = (
@@ -266,30 +270,54 @@ if st.session_state.document_summaries or st.session_state.image_summaries:
 
 # 8. API Key Guard
 if not api_key:
+    if previous := st.session_state.pop("jarvis_engine", None):
+        close = getattr(previous, "close", None)
+        if close is not None:
+            close()
+    st.session_state.pop("jarvis_engine_key", None)
     st.warning("JARVIS Standby: Please enter your API Key in the sidebar to activate the personal intelligence engine.")
     st.info("Tip: Select OpenRouter to use GPT-4o, Claude 3.5 Sonnet, or Gemini with a single API key.")
     st.stop()
 
-# 9. Build Document Retriever Tool if vector store exists
-document_tool = None
-if st.session_state.vector_store is not None:
-    document_tool = create_document_retriever_tool(st.session_state.vector_store, top_k=num_chunks)
-
-# 10. Initialize Jarvis Agent Orchestrator
+# Reuse the graph and its provider client within this Streamlit session.
+engine_key = (
+    api_provider,
+    sha256(api_key.encode()).digest(),
+    model_name,
+    base_url,
+    temperature,
+    persona_choice,
+    deep_research,
+    enable_guardrails,
+    st.session_state.session_id,
+    id(st.session_state.vector_store),
+    num_chunks,
+    sha256(ProfileManager.get_assistant_system_context().encode()).digest(),
+)
 try:
-    jarvis_engine = JarvisOrchestrator(
-        api_provider=api_provider,
-        api_key=api_key,
-        model_name=model_name,
-        base_url=base_url,
-        temperature=temperature,
-        persona=persona_choice,
-        deep_research_mode=deep_research,
-        document_tool=document_tool,
-        enable_guardrails=enable_guardrails,
-        tool_state=st.session_state.tool_state,
-        session_id=st.session_state.session_id,
-    )
+    if st.session_state.get("jarvis_engine_key") != engine_key:
+        index = st.session_state.vector_store
+        document_tool = create_document_retriever_tool(index, top_k=num_chunks) if index is not None else None
+        jarvis_engine = JarvisOrchestrator(
+            api_provider=api_provider,
+            api_key=api_key,
+            model_name=model_name,
+            base_url=base_url,
+            temperature=temperature,
+            persona=persona_choice,
+            deep_research_mode=deep_research,
+            document_tool=document_tool,
+            enable_guardrails=enable_guardrails,
+            tool_state=st.session_state.tool_state,
+            session_id=st.session_state.session_id,
+        )
+        if previous := st.session_state.get("jarvis_engine"):
+            close = getattr(previous, "close", None)
+            if close is not None:
+                close()
+        st.session_state.jarvis_engine = jarvis_engine
+        st.session_state.jarvis_engine_key = engine_key
+    jarvis_engine = st.session_state.jarvis_engine
 except Exception as e:
     st.error(f"Failed to initialize Jarvis Orchestrator: {str(e)}")
     logger.error(f"Orchestrator init error: {str(e)}", exc_info=True)
@@ -352,7 +380,7 @@ with tab_chat:
                 # Render Annotated Images
                 annotated_imgs = artifacts.get("annotated_images", [])
                 for name, ann_img in annotated_imgs:
-                    st.image(ann_img, caption=f"YOLOv8 Object Detection: {name}", use_column_width=True)
+                    st.image(ann_img, caption=f"YOLOv8 Object Detection: {name}", width="stretch")
 
     # Voice Chat Input Expander
     with st.expander("🎙️ Speak Voice Directive to Chat", expanded=False):
@@ -405,7 +433,7 @@ with tab_chat:
                 # Render Annotated Images
                 annotated_imgs = result.get("annotated_images", [])
                 for name, ann_img in annotated_imgs:
-                    st.image(ann_img, caption=f"YOLOv8 Object Detection: {name}", use_column_width=True)
+                    st.image(ann_img, caption=f"YOLOv8 Object Detection: {name}", width="stretch")
 
                 # Store AI Message and Artifacts
                 ai_msg = AIMessage(content=answer_text)
@@ -621,8 +649,8 @@ with tab_mission:
             with st.container():
                 st.markdown(
                     f"<div class='apple-card'>"
-                    f"<strong>Step {idx + 1}: {task.get('title')}</strong> — <span class='apple-badge {badge_tone}'>{t_status.upper()}</span><br>"
-                    f"<span style='color:#A1A1A6; font-size:0.85rem;'>{task.get('instruction')}</span>"
+                    f"<strong>Step {idx + 1}: {escape(str(task.get('title')))}</strong> — <span class='apple-badge {badge_tone}'>{escape(str(t_status.upper()))}</span><br>"
+                    f"<span style='color:#A1A1A6; font-size:0.85rem;'>{escape(str(task.get('instruction')))}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
@@ -720,8 +748,8 @@ with tab_career:
 
         st.markdown(
             f"<div class='apple-card'>"
-            f"<strong>ATS Assessment: <span class='apple-badge {badge_tone}'>{interp.get('badge', 'Status').upper()}</span></strong><br>"
-            f"<span style='color:#A1A1A6; font-size:0.9rem;'>{interp.get('message', '')}</span>"
+            f"<strong>ATS Assessment: <span class='apple-badge {badge_tone}'>{escape(str(interp.get('badge', 'Status').upper()))}</span></strong><br>"
+            f"<span style='color:#A1A1A6; font-size:0.9rem;'>{escape(str(interp.get('message', '')))}</span>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -736,8 +764,8 @@ with tab_career:
             st.markdown(
                 f"<div class='apple-card'>"
                 f"<strong>Market Valuation & Role Prediction:</strong><br>"
-                f"• Target Job Classification: <strong>{role.get('job_title')}</strong> ({role.get('category')} Domain)<br>"
-                f"• Estimated Market Base: <strong>{curr}{sal.get('base', 0):,}</strong> (Range: {curr}{sal['range'].get('min', 0):,} – {curr}{sal['range'].get('max', 0):,}) &bull; Confidence: <strong>{sal.get('confidence', 'Moderate')}</strong>"
+                f"• Target Job Classification: <strong>{escape(str(role.get('job_title')))}</strong> ({escape(str(role.get('category')))} Domain)<br>"
+                f"• Estimated Market Base: <strong>{escape(str(curr))}{sal.get('base', 0):,}</strong> (Range: {escape(str(curr))}{sal['range'].get('min', 0):,} – {escape(str(curr))}{sal['range'].get('max', 0):,}) &bull; Confidence: <strong>{escape(str(sal.get('confidence', 'Moderate')))}</strong>"
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -749,8 +777,8 @@ with tab_career:
             if skills:
                 for cat, items in skills.items():
                     c_name = cat.replace("_", " ").title()
-                    pills = " ".join([f"<span class='apple-pill'>{s}</span>" for s in items])
-                    st.markdown(f"**{c_name}**: {pills}", unsafe_allow_html=True)
+                    pills = " ".join([f"<span class='apple-pill'>{escape(str(s))}</span>" for s in items])
+                    st.markdown(f"**{escape(c_name)}**: {pills}", unsafe_allow_html=True)
             else:
                 st.caption("No standard technical skills detected.")
 
@@ -762,11 +790,11 @@ with tab_career:
 
             if crit:
                 st.markdown("**Critical Keywords (Must Include):**")
-                crit_pills = " ".join([f"<span class='apple-badge red'>{k}</span>" for k in crit])
+                crit_pills = " ".join([f"<span class='apple-badge red'>{escape(str(k))}</span>" for k in crit])
                 st.markdown(crit_pills, unsafe_allow_html=True)
             if imp:
                 st.markdown("**Important Keywords (Recommended):**")
-                imp_pills = " ".join([f"<span class='apple-badge amber'>{k}</span>" for k in imp])
+                imp_pills = " ".join([f"<span class='apple-badge amber'>{escape(str(k))}</span>" for k in imp])
                 st.markdown(imp_pills, unsafe_allow_html=True)
             if not crit and not imp:
                 st.success("No missing critical or important keywords detected!")
@@ -867,7 +895,7 @@ with tab_outreach:
         if detected_tags:
             st.markdown(
                 "**Detected Dynamic Personalization Tags:** "
-                + " ".join([f"<span class='apple-pill'>{'{' + t + '}'}</span>" for t in detected_tags]),
+                + " ".join([f"<span class='apple-pill'>{escape('{' + t + '}')}</span>" for t in detected_tags]),
                 unsafe_allow_html=True,
             )
 
@@ -875,7 +903,9 @@ with tab_outreach:
         if parsed_records:
             st.markdown("---")
             st.markdown("#### **Live Recipient Previewer**")
-            preview_idx = st.slider("Select Recipient to Preview Rendered Output:", 1, len(parsed_records), 1) - 1
+            preview_idx = 0
+            if len(parsed_records) > 1:
+                preview_idx = st.slider("Select Recipient to Preview Rendered Output:", 1, len(parsed_records), 1) - 1
             curr_rec = parsed_records[preview_idx]
 
             rend_subj = CampaignManager.render_template(
@@ -997,9 +1027,9 @@ with tab_outreach:
                     with st.container():
                         st.markdown(
                             f"<div class='apple-card'>"
-                            f"<strong>{step['stage']}</strong><br>"
-                            f"<strong>Subject:</strong> <code>{step['subject']}</code><br><br>"
-                            f"<div style='white-space: pre-wrap; font-size:0.9rem;'>{step['body']}</div>"
+                            f"<strong>{escape(str(step['stage']))}</strong><br>"
+                            f"<strong>Subject:</strong> <code>{escape(str(step['subject']))}</code><br><br>"
+                            f"<div style='white-space: pre-wrap; font-size:0.9rem;'>{escape(str(step['body']))}</div>"
                             f"</div>",
                             unsafe_allow_html=True,
                         )
@@ -1126,7 +1156,7 @@ with tab_profile:
     if memories:
         for m in memories:
             st.markdown(
-                f"- **{m.get('fact')}** (_{m.get('timestamp')}_) <span class='apple-badge blue'>{m.get('category', 'general')}</span>",
+                f"- **{escape(str(m.get('fact')))}** (_{escape(str(m.get('timestamp')))}_) <span class='apple-badge blue'>{escape(str(m.get('category', 'general')))}</span>",
                 unsafe_allow_html=True,
             )
     else:

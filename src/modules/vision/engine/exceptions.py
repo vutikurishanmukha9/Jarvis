@@ -9,7 +9,7 @@ and more informative error messages.
 class MultimodalAIError(Exception):
     """Base exception for all Multimodal AI errors."""
 
-    def __init__(self, message: str, details: dict = None):
+    def __init__(self, message: str, details: dict | None = None):
         self.message = message
         self.details = details or {}
         super().__init__(self.message)
@@ -30,7 +30,7 @@ class ImageProcessingError(MultimodalAIError):
 class ImageLoadError(ImageProcessingError):
     """Raised when an image cannot be loaded."""
 
-    def __init__(self, path: str, reason: str = None):
+    def __init__(self, path: str, reason: str | None = None):
         message = f"Failed to load image: {path}"
         details = {"path": path}
         if reason:
@@ -41,9 +41,9 @@ class ImageLoadError(ImageProcessingError):
 class ImageFormatError(ImageProcessingError):
     """Raised when image format is not supported."""
 
-    def __init__(self, format: str, supported: list = None):
+    def __init__(self, format: str, supported: list | None = None):
         message = f"Unsupported image format: {format}"
-        details = {"format": format}
+        details: dict[str, str | list] = {"format": format}
         if supported:
             details["supported_formats"] = supported
         super().__init__(message, details)
@@ -52,7 +52,7 @@ class ImageFormatError(ImageProcessingError):
 class ImageSizeError(ImageProcessingError):
     """Raised when image size is invalid or too large."""
 
-    def __init__(self, size: tuple, max_size: tuple = None):
+    def __init__(self, size: tuple, max_size: tuple | None = None):
         message = f"Invalid image size: {size}"
         details = {"size": size}
         if max_size:
@@ -70,7 +70,7 @@ class ObjectDetectionError(MultimodalAIError):
 class ModelLoadError(ObjectDetectionError):
     """Raised when a model fails to load."""
 
-    def __init__(self, model_name: str, reason: str = None):
+    def __init__(self, model_name: str, reason: str | None = None):
         message = f"Failed to load model: {model_name}"
         details = {"model_name": model_name}
         if reason:
@@ -94,7 +94,7 @@ class LLMError(MultimodalAIError):
 class ModelInitializationError(LLMError):
     """Raised when LLM model fails to initialize."""
 
-    def __init__(self, model_id: str, reason: str = None):
+    def __init__(self, model_id: str, reason: str | None = None):
         message = f"Failed to initialize LLM model: {model_id}"
         details = {"model_id": model_id}
         if reason:
@@ -146,7 +146,7 @@ class ConfigurationError(MultimodalAIError):
 class InvalidConfigError(ConfigurationError):
     """Raised when configuration values are invalid."""
 
-    def __init__(self, key: str, value, valid_values: list = None):
+    def __init__(self, key: str, value, valid_values: list | None = None):
         message = f"Invalid configuration value for '{key}': {value}"
         details = {"key": key, "value": value}
         if valid_values:
@@ -164,12 +164,12 @@ class ResourceError(MultimodalAIError):
 class OutOfMemoryError(ResourceError):
     """Raised when system runs out of memory."""
 
-    def __init__(self, required: int = None, available: int = None):
+    def __init__(self, required: int | None = None, available: int | None = None):
         message = "Out of memory"
         details = {}
-        if required:
+        if required is not None:
             details["required_mb"] = required
-        if available:
+        if available is not None:
             details["available_mb"] = available
         super().__init__(message, details)
 
@@ -186,7 +186,7 @@ class GPUNotAvailableError(ResourceError):
 class URLLoadError(MultimodalAIError):
     """Raised when loading from URL fails."""
 
-    def __init__(self, url: str, reason: str = None):
+    def __init__(self, url: str, reason: str | None = None):
         message = f"Failed to load from URL: {url}"
         details = {"url": url}
         if reason:

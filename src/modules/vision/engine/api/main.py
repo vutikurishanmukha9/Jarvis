@@ -3,11 +3,15 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image, UnidentifiedImageError
+
+from src.config import SUPPORTED_IMAGE_EXTENSIONS
 
 from ..multimodal_system import MultimodalAI
 from .manager import JobManager
@@ -78,18 +82,21 @@ async def analyze_image(
     file_location: Optional[Path] = None
     submitted = False
     try:
-        temp_dir = Path.cwd() / "temp_uploads"
-        temp_dir.mkdir(mode=0o700, exist_ok=True)
         suffix = Path(file.filename or "").suffix.lower()
-        file_location = temp_dir / f"{uuid.uuid4().hex}{suffix}"
+        if suffix not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=415, detail="Unsupported image extension.")
 
-        total_bytes = 0
-        with file_location.open("wb") as file_object:
-            while chunk := await file.read(64 * 1024):
-                total_bytes += len(chunk)
-                if total_bytes > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="Uploaded image exceeds the 20MB limit.")
-                file_object.write(chunk)
+        image_data = BytesIO()
+        while chunk := await file.read(64 * 1024):
+            if image_data.tell() + len(chunk) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded image exceeds the 20MB limit.")
+            image_data.write(chunk)
+        image_data.seek(0)
+        try:
+            with Image.open(image_data, formats=("PNG", "JPEG", "WEBP", "BMP")) as image:
+                image.verify()
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
+            raise HTTPException(status_code=415, detail="The upload is not a supported image.") from exc
 
         # Parse config
         analysis_config = None
@@ -98,6 +105,11 @@ async def analyze_image(
                 analysis_config = json.loads(config)
             except json.JSONDecodeError as exc:
                 raise HTTPException(status_code=400, detail="Invalid JSON in config") from exc
+
+        temp_dir = Path.cwd() / "temp_uploads"
+        temp_dir.mkdir(mode=0o700, exist_ok=True)
+        file_location = temp_dir / f"{uuid.uuid4().hex}{suffix}"
+        file_location.write_bytes(image_data.getvalue())
 
         # Submit job
         job_id = await manager.submit_job(str(file_location), question, analysis_config)

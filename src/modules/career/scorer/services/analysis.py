@@ -108,11 +108,15 @@ def analyze_resume(resume_text: str) -> Tuple[str, List[Tuple[str, float]], floa
         if not model_manager._models_loaded:
             model_manager.load_models()
 
-        # Predict job category
-        predicted_job = model_manager.resume_classifier.predict([resume_text])[0]
+        classifier = model_manager.resume_classifier
+        embedding_model = model_manager.embed_model
+        if classifier is None or embedding_model is None:
+            raise RuntimeError("Career classification models are unavailable.")
+
+        predicted_job = classifier.predict([resume_text])[0]
 
         # Generate resume embedding
-        resume_embed = model_manager.embed_model.encode([resume_text], convert_to_tensor=True)
+        resume_embed = embedding_model.encode([resume_text], convert_to_tensor=True)
 
         # High-performance FAISS ANN vector lookup
         faiss_results = model_manager.search_jobs(resume_embed, top_k=TOP_MATCHES)
@@ -138,6 +142,8 @@ def analyze_resume(resume_text: str) -> Tuple[str, List[Tuple[str, float]], floa
         salary_engine = "local model"
         try:
             model = model_manager.salary_model
+            if model is None:
+                raise RuntimeError("The salary prediction model is unavailable.")
             if hasattr(model, "feature_names_in_"):
                 col_names = model.feature_names_in_
                 if len(col_names) == 1:
@@ -216,11 +222,14 @@ def calculate_jd_resume_match(resume_text: str, jd_text: str) -> Tuple[float, Di
             model_manager.load_models()
 
         component_scores = {}
-        detailed_results = {}
+        detailed_results: Dict[str, Any] = {}
+        embedding_model = model_manager.embed_model
+        if embedding_model is None:
+            raise RuntimeError("The career embedding model is unavailable.")
 
         # 1. SEMANTIC SIMILARITY (40% weight)
-        resume_embedding = model_manager.embed_model.encode(resume_text, convert_to_tensor=True)
-        jd_embedding = model_manager.embed_model.encode(jd_text, convert_to_tensor=True)
+        resume_embedding = embedding_model.encode(resume_text, convert_to_tensor=True)
+        jd_embedding = embedding_model.encode(jd_text, convert_to_tensor=True)
         raw_semantic = util.cos_sim(resume_embedding, jd_embedding).item()
 
         # Calibrate semantic score.
@@ -232,9 +241,9 @@ def calculate_jd_resume_match(resume_text: str, jd_text: str) -> Tuple[float, Di
         #   0.7+     = near-identical meaning
         # We map this to a 0–100 user-facing score.
         if raw_semantic < 0.2:
-            semantic_score = raw_semantic * 100  # 0–20 → 0–20
+            semantic_score = max(0.0, raw_semantic * 100)
         elif raw_semantic < 0.3:
-            semantic_score = 30 + (raw_semantic - 0.2) * 200  # 0.2–0.3 → 30–50
+            semantic_score = 20 + (raw_semantic - 0.2) * 300  # 0.2–0.3 → 20–50
         else:
             semantic_score = min(98, 50 + (raw_semantic - 0.3) * 112.5)  # 0.3+ → 50–98
 
@@ -273,7 +282,7 @@ def calculate_jd_resume_match(resume_text: str, jd_text: str) -> Tuple[float, Di
         missing_skills_by_category = {}
         matched_skills_by_category = {}
 
-        for category in resume_skills_categorized.keys():
+        for category in sorted(resume_skills_categorized.keys() | jd_skills_categorized.keys()):
             resume_cat_skills = resume_skills_categorized.get(category, set())
             jd_cat_skills = jd_skills_categorized.get(category, set())
 
@@ -300,8 +309,8 @@ def calculate_jd_resume_match(resume_text: str, jd_text: str) -> Tuple[float, Di
         jd_sentences = [s for s in split_into_sentences(jd_text) if _is_substantive_sentence(s)][:12]
 
         if resume_sentences and jd_sentences:
-            resume_sent_embeds = model_manager.embed_model.encode(resume_sentences, convert_to_tensor=True)
-            jd_sent_embeds = model_manager.embed_model.encode(jd_sentences, convert_to_tensor=True)
+            resume_sent_embeds = embedding_model.encode(resume_sentences, convert_to_tensor=True)
+            jd_sent_embeds = embedding_model.encode(jd_sentences, convert_to_tensor=True)
 
             similarities = util.cos_sim(jd_sent_embeds, resume_sent_embeds)
             max_sims = similarities.max(dim=1).values

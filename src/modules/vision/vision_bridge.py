@@ -6,6 +6,7 @@ OCR text extraction, color analysis, and image metrics) into Jarvis.
 
 import io
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
@@ -36,7 +37,9 @@ if _LANGCHAIN_PADDLE_DIR.exists() and str(_LANGCHAIN_PADDLE_DIR) not in sys.path
 
 _PADDLEOCR_AVAILABLE: Optional[bool] = None
 _paddleocr_lock = threading.Lock()
-_paddleocr_instance: Optional[Any] = None
+_paddleocr_models: dict[tuple[str, bool], Any] = {}
+_yolo_lock = threading.Lock()
+_yolo_models: dict[str, Any] = {}
 
 
 def is_paddleocr_available() -> bool:
@@ -77,7 +80,7 @@ def extract_text_paddleocr(image_input: Any, lang: str = "en", use_angle_cls: bo
             if isinstance(image_input, bytes):
                 import cv2
 
-                nparr = np.frombuffer(image_input, np.uint8)
+                nparr: np.ndarray = np.frombuffer(image_input, np.uint8)
                 img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             elif isinstance(image_input, Image.Image):
                 import cv2
@@ -94,11 +97,10 @@ def extract_text_paddleocr(image_input: Any, lang: str = "en", use_angle_cls: bo
 
             from paddleocr import PaddleOCR
 
-            global _paddleocr_instance
-            if _paddleocr_instance is None:
-                _paddleocr_instance = PaddleOCR(use_angle_cls=use_angle_cls, lang=lang)
-
-            ocr_results = _paddleocr_instance.ocr(img_bgr, cls=use_angle_cls)
+            options = (lang, use_angle_cls)
+            if options not in _paddleocr_models:
+                _paddleocr_models[options] = PaddleOCR(use_angle_cls=use_angle_cls, lang=lang)
+            ocr_results = _paddleocr_models[options].ocr(img_bgr, cls=use_angle_cls)
             lines: List[str] = []
             boxes: List[Dict[str, Any]] = []
 
@@ -204,8 +206,12 @@ def analyze_image_deep(filename: Optional[str] = None) -> Dict[str, Any]:
 
             from .yolo_compat import get_yolo_class
 
-            model = get_yolo_class()("yolov8n.pt")
-            results = model(bgr_img, conf=0.35, verbose=False)[0]
+            model_path = os.getenv("YOLO_MODEL", "yolov8n.pt")
+            with _yolo_lock:
+                if model_path not in _yolo_models:
+                    _yolo_models[model_path] = get_yolo_class()(model_path)
+                model = _yolo_models[model_path]
+                results = model(bgr_img, conf=0.35, verbose=False)[0]
 
             annotated_bgr = bgr_img.copy()
             for box in results.boxes:
@@ -267,7 +273,7 @@ def analyze_image_deep(filename: Optional[str] = None) -> Dict[str, Any]:
             rgb_data = img_data["rgb"].reshape((-1, 3)).astype(np.float32)
             criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
             _, labels, centers = cv2.kmeans(rgb_data, 4, None, criteria, 10, cv2.KMEANS_RANDOM_CENTERS)
-            centers = np.uint8(centers)
+            centers = np.asarray(centers, dtype=np.uint8)
             labels = labels.flatten()
             for i, center in enumerate(centers):
                 pct = round(float(np.sum(labels == i) / len(labels) * 100), 1)

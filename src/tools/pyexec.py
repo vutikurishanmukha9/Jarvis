@@ -1,6 +1,7 @@
 import ast
 import io
 import json
+import sys
 from base64 import b64decode
 from pathlib import Path
 from typing import Any, List, Optional
@@ -148,7 +149,9 @@ def _execute_python(code: str) -> tuple[int, str]:
         f"print(execute({clean_code!r}, {BLOCKED_MODULES!r}, {DANGEROUS_CALL_NAMES!r}, {MAX_OUTPUT_BYTES}))"
     )
     exit_code, stdout, stderr = run_sandboxed_python_code(
-        worker_code, memory_limit_mb=1024, timeout_seconds=EXECUTION_TIMEOUT_SECONDS
+        worker_code,
+        memory_limit_mb=1024 if sys.platform == "win32" else 2048,
+        timeout_seconds=EXECUTION_TIMEOUT_SECONDS,
     )
     if exit_code == -1:
         return -1, f"Execution Timeout: Code did not complete within {EXECUTION_TIMEOUT_SECONDS} seconds."

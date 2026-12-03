@@ -118,11 +118,13 @@ def extract_years_of_experience(text: str) -> float:
     explicit_years: list[float] = []
 
     # "X years of experience" / "X+ years"
-    for m in re.finditer(r"(\d+)\+?\s*years?\s*(?:of)?\s*(?:experience|exp|expertise)", text_lower):
+    for m in re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)\+?\s*years?\s*(?:of)?\s*(?:experience|exp|expertise)", text_lower):
         explicit_years.append(float(m.group(1)))
 
     # "X-Y years of experience" → take the higher number
-    for m in re.finditer(r"(\d+)\s*[-–]\s*(\d+)\s*years?\s*(?:of)?\s*(?:experience|exp)", text_lower):
+    for m in re.finditer(
+        r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*years?\s*(?:of)?\s*(?:experience|exp)", text_lower
+    ):
         explicit_years.append(float(m.group(2)))
 
     if explicit_years:
@@ -140,28 +142,30 @@ def extract_years_of_experience(text: str) -> float:
         r"((?:19|20)\d{2})|"
         r"(present|current|till\s*date|to\s*date|ongoing))"
     )
-    total_months = 0
-    range_matches = list(re.finditer(month_range_pattern, exp_text))
+    ranges = []
+    current = current_year * 12 + current_month
+    for match in re.finditer(month_range_pattern, exp_text):
+        start = int(match.group(2)) * 12 + _parse_month(match.group(1))
+        end = current if match.group(5) else int(match.group(4)) * 12 + _parse_month(match.group(3))
+        end = min(end, current)
+        if start < end:
+            ranges.append((start, end))
 
-    if range_matches:
-        for m in range_matches:
-            start_month = _parse_month(m.group(1))
-            start_year = int(m.group(2))
+    year_ranges = re.sub(month_range_pattern, " ", exp_text)
+    for match in re.finditer(r"\b((?:19|20)\d{2})\s*[-–—]+\s*((?:19|20)\d{2}|present|current|ongoing)\b", year_ranges):
+        start = int(match.group(1)) * 12 + 1
+        raw_end = match.group(2)
+        end = min(int(raw_end) * 12 + 1, current) if raw_end.isdigit() else current
+        if start < end:
+            ranges.append((start, end))
 
-            if m.group(5):  # "present" / "current"
-                end_month = current_month
-                end_year = current_year
-            else:
-                end_month = _parse_month(m.group(3))
-                end_year = int(m.group(4))
-
-            # Calculate duration in months
-            duration = (end_year - start_year) * 12 + (end_month - start_month)
-            if duration > 0:
-                total_months += duration
-
-        if total_months > 0:
-            return round(total_months / 12, 1)
+    if ranges:
+        total_months = 0
+        previous_end = 0
+        for start, end in sorted(ranges):
+            total_months += max(0, end - max(start, previous_end))
+            previous_end = max(previous_end, end)
+        return round(total_months / 12, 1)
 
     # ── 3. Year-only fallback ──────────────────────────────────────
     year_pattern = r"\b((?:19|20)\d{2})\b"

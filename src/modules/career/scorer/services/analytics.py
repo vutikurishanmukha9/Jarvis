@@ -45,7 +45,7 @@ def track_analysis(analysis_type: str, data: Dict[str, Any]) -> None:
                 analytics["summary"]["total_matches"] += 1
                 # Update average match score
                 match_scores = [
-                    a["data"].get("match_percentage", 0)
+                    a["data"].get("match_percentage", a["data"].get("match_pct", 0))
                     for a in analytics["analyses"]
                     if a["type"] in ("jd_match", "analyze_full")
                 ]

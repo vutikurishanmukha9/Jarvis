@@ -11,13 +11,27 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Sequence
 
 from langchain_core.tools import BaseTool, tool
 
 from src.assistant.workspace_tools import _resolve_workspace_path, save_workspace_artifact
+from src.config import SystemConfig
 
 logger = logging.getLogger(__name__)
+_EXTRACT_CONFIG: ContextVar[tuple[str, str | None, str] | None] = ContextVar("extract_config", default=None)
+
+
+@contextmanager
+def extraction_config_scope(api_key: str, base_url: str | None, model: str):
+    token = _EXTRACT_CONFIG.set((api_key, base_url, model))
+    try:
+        yield
+    finally:
+        _EXTRACT_CONFIG.reset(token)
+
 
 # Lazy detection of LangExtract
 _LANGEXTRACT_AVAILABLE: Optional[bool] = None
@@ -84,6 +98,12 @@ def extract_grounded_entities(
         }
         if examples is not None:
             kwargs["examples"] = examples
+        if base_url is not None:
+            kwargs["model_url"] = base_url
+            if language_model_type is None:
+                from langextract.providers.openai import OpenAILanguageModel
+
+                language_model_type = OpenAILanguageModel
         if api_key is not None:
             kwargs["api_key"] = api_key
         if language_model_type is not None:
@@ -186,8 +206,16 @@ def extract_structured_entities_tool(text: str, extraction_goal: str) -> str:
             }
         )
 
+    configured = _EXTRACT_CONFIG.get()
+    if configured is None:
+        config = SystemConfig.from_env()
+        configured = config.api_key, config.base_url, config.model_name
+    api_key, base_url, model_name = configured
     res = extract_grounded_entities(
         text=text,
+        api_key=api_key or None,
+        base_url=base_url,
+        model_id=model_name,
         prompt_description=f"Extract key entities and attributes matching: {extraction_goal}",
     )
     if not res.get("success"):

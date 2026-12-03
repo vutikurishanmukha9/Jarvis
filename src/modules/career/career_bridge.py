@@ -38,7 +38,7 @@ def calculate_deep_ats_metrics(resume_text: str, jd_text: str, mode: str = "deep
         }
 
 
-def get_resume_skills_categorized(text: str) -> Dict[str, List[str]]:
+def get_resume_skills_categorized(text: str) -> Dict[str, set[str]]:
     """Extract and categorize all skills found in text."""
     try:
         return extract_skills(text)
