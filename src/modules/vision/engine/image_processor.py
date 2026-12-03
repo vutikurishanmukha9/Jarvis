@@ -15,12 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 import pytesseract
-from ultralytics import YOLO
 
+from ..yolo_compat import get_yolo_class
 from .utils import convert_bgr_to_rgb, draw_bounding_box, get_image_info, load_image, normalize_image, resize_image
 
 # Set up logging
 logger = logging.getLogger(__name__)
+YOLO = get_yolo_class()
 
 
 class ImageProcessor:

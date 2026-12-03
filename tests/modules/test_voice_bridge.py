@@ -3,7 +3,11 @@ Unit tests for J.A.R.V.I.S. Voice Intelligence Bridge.
 """
 
 import io
+import sys
+from types import ModuleType
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from src.modules.voice.voice_bridge import (
     is_local_whisper_available,
@@ -11,9 +15,11 @@ from src.modules.voice.voice_bridge import (
 )
 
 
-def test_voice_availability():
-    """Verify that faster-whisper is recognized as available."""
-    assert is_local_whisper_available() is True
+@pytest.mark.parametrize("available", [True, False])
+def test_voice_availability(monkeypatch, available):
+    """Verify that an optional Whisper installation is detected."""
+    monkeypatch.setitem(sys.modules, "faster_whisper", ModuleType("faster_whisper") if available else None)
+    assert is_local_whisper_available() is available
 
 
 def test_transcribe_empty_audio():
@@ -49,7 +55,10 @@ def test_transcribe_local_whisper_mock():
     mock_model = MagicMock()
     mock_model.transcribe.return_value = ([mock_segment_1, mock_segment_2], mock_info)
 
-    with patch("src.modules.voice.voice_bridge.get_local_whisper_model", return_value=mock_model):
+    with (
+        patch("src.modules.voice.voice_bridge.is_local_whisper_available", return_value=True),
+        patch("src.modules.voice.voice_bridge.get_local_whisper_model", return_value=mock_model),
+    ):
         res = transcribe_voice_directive(fake_audio_bytes, model_size="base")
 
     assert res["success"] is True
@@ -72,7 +81,10 @@ def test_transcribe_bytes_io_stream():
     mock_model = MagicMock()
     mock_model.transcribe.return_value = ([mock_segment], mock_info)
 
-    with patch("src.modules.voice.voice_bridge.get_local_whisper_model", return_value=mock_model):
+    with (
+        patch("src.modules.voice.voice_bridge.is_local_whisper_available", return_value=True),
+        patch("src.modules.voice.voice_bridge.get_local_whisper_model", return_value=mock_model),
+    ):
         res = transcribe_voice_directive(stream)
 
     assert res["success"] is True

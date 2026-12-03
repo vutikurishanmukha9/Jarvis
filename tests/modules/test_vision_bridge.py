@@ -3,12 +3,34 @@ Tests for Vision Bridge: image registration, dimension extraction, memory cache,
 """
 
 import io
+import sys
+from types import SimpleNamespace
 
 from PIL import Image
 
 from src.modules.vision import clear_active_images, get_vision_tools, register_uploaded_image
+from src.modules.vision.yolo_compat import get_yolo_class
 from src.tool_state import ToolState, get_tool_state, tool_state_scope
 from tests.conftest import MockUploadedFile
+
+
+def test_yolo_preserves_pillow_open_keyword(monkeypatch):
+    original_open = Image.open
+    model_class = object()
+    stream = io.BytesIO()
+    Image.new("RGB", (2, 3)).save(stream, format="PNG")
+    stream.seek(0)
+
+    def ultralytics_open(filename, *args, **kwargs):
+        return original_open(filename, *args, **kwargs)
+
+    ultralytics_open.__module__ = "ultralytics.utils.patches"
+    monkeypatch.setattr(Image, "open", ultralytics_open)
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=model_class))
+
+    assert get_yolo_class() is model_class
+    with Image.open(fp=stream, formats=("PNG",)) as image:
+        assert image.size == (2, 3)
 
 
 def test_vision_image_registration_jpg(sample_image_file):

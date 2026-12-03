@@ -2,11 +2,12 @@ import logging
 from typing import Any, Dict, List
 
 import numpy as np
-from ultralytics import YOLO
 
+from ...yolo_compat import get_yolo_class
 from .interfaces import VisionService
 
 logger = logging.getLogger(__name__)
+YOLO = get_yolo_class()
 
 
 class LocalYoloService(VisionService):

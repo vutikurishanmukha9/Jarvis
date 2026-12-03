@@ -201,9 +201,10 @@ def analyze_image_deep(filename: Optional[str] = None) -> Dict[str, Any]:
         # 1. YOLOv8 Object Detection
         try:
             import cv2
-            from ultralytics import YOLO
 
-            model = YOLO("yolov8n.pt")
+            from .yolo_compat import get_yolo_class
+
+            model = get_yolo_class()("yolov8n.pt")
             results = model(bgr_img, conf=0.35, verbose=False)[0]
 
             annotated_bgr = bgr_img.copy()
